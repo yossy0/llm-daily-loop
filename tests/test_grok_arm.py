@@ -3,12 +3,9 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -801,6 +798,72 @@ class ArmRunTest(unittest.TestCase):
             self.assertEqual(called["n"], 1, header)
             self.assertEqual(len([r for r in rows if r["strategy_tag"] == "grok_catalyst"]), 2, header)
 
+    def test_estimate_without_readable_started_at_stops_only_grok(self):
+        """ticks が空で見込みがある行は、started_at が読めなければ Grok だけ止める。
+
+        費用も見込みも無い行は、started_at が読めなくても Grok を止めない。
+        """
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        header = (
+            "recorded_at_utc,session_date,strategy_tag,status,reason,"
+            "cost_in_usd_ticks,estimated_cost_usd,estimate_counts,"
+            "model_requested,model_returned,prompt_sha256,started_at_utc,"
+            "finished_at_utc,tools_specified,x_search_calls,web_search_calls,citation_count"
+        )
+
+        def write_row(**fields):
+            for path in (self.log, self.runs):
+                if os.path.exists(path):
+                    os.remove(path)
+            with open(self.runs, "w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=header.split(","))
+                w.writeheader()
+                w.writerow(fields)
+
+        def transport_factory(called):
+            def transport(_body):
+                called["n"] += 1
+                return self._grok_body(json.dumps([self.pred()]), status="completed")
+            return transport
+
+        for started_at in ("", "garbage"):
+            write_row(
+                strategy_tag="grok_catalyst",
+                status="ok",
+                cost_in_usd_ticks="",
+                estimated_cost_usd="19.95",
+                estimate_counts="yes",
+                started_at_utc=started_at,
+            )
+            called = {"n": 0}
+            code, out, rows, _runs = self.drive(
+                _Client([self.pred()]), transport_factory(called),
+            )
+            self.assertIsNone(code, started_at)
+            self.assertEqual(called["n"], 0, started_at)
+            self.assertEqual(
+                [r["strategy_tag"] for r in rows],
+                ["llm_catalyst", "llm_catalyst"],
+                started_at,
+            )
+            self.assertIn("費用記録が読めない", out)
+
+        write_row(
+            strategy_tag="llm_catalyst",
+            cost_in_usd_ticks="",
+            estimated_cost_usd="",
+            estimate_counts="",
+            started_at_utc="garbage",
+        )
+        called = {"n": 0}
+        code, out, rows, _runs = self.drive(
+            _Client([self.pred()]), transport_factory(called),
+        )
+        self.assertIsNone(code)
+        self.assertEqual(called["n"], 1)
+        self.assertEqual(len([r for r in rows if r["strategy_tag"] == "grok_catalyst"]), 2)
+        self.assertNotIn("費用記録が読めない", out)
+
     def test_completed_response_is_not_truncated(self):
         os.environ["XAI_API_KEY"] = "unit-test-key"
 
@@ -837,65 +900,10 @@ class ArmRunTest(unittest.TestCase):
         )
 
 
-ROOT = Path(__file__).resolve().parents[1]
-_MAIN_MOD = None
-
-
-def _origin_main_module():
-    """origin/main の llm_daily_loop.py を、今のモジュールとは別に読み込む。"""
-    global _MAIN_MOD
-    if _MAIN_MOD is not None:
-        return _MAIN_MOD
-    raw = subprocess.check_output(["git", "show", "origin/main:llm_daily_loop.py"])
-    path = Path(tempfile.gettempdir()) / "llm_daily_loop_origin_main.py"
-    path.write_bytes(raw)
-    spec = importlib.util.spec_from_file_location("llm_daily_loop_origin_main", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _MAIN_MOD = mod
-    return mod
-
-
-def _run_origin_main(payload, ctx, log_path):
-    mod = _origin_main_module()
-    saved = {
-        name: getattr(mod, name)
-        for name in ("LOG", "WATCH", "dt", "fetch_daily", "fetch_intraday",
-                     "build_context", "predict")
-    }
-    fixed = dt.datetime(2026, 12, 23, 8, 0, tzinfo=m.ET).astimezone(dt.timezone.utc)
-
-    class _DT:
-        class datetime:
-            @staticmethod
-            def now(tz=None):
-                return fixed if tz is None else fixed.astimezone(tz)
-
-        timezone = dt.timezone
-        time = dt.time
-        timedelta = dt.timedelta
-        date = dt.date
-
-    mod.LOG = log_path
-    mod.WATCH = str(ROOT / "watchlist.csv")
-    mod.dt = _DT
-    mod.fetch_daily = lambda tickers: {}
-    mod.fetch_intraday = lambda tickers: {}
-    mod.build_context = lambda pairs, daily: ctx
-    mod.predict = lambda ctx, session, regime_hint="": payload
-    argv = sys.argv
-    sys.argv = ["llm_daily_loop.py"]
-    code = None
-    try:
-        try:
-            mod.main()
-        except SystemExit as e:
-            code = e.code
-    finally:
-        sys.argv = argv
-        for name, value in saved.items():
-            setattr(mod, name, value)
-    return code, mod.read_log(log_path)
+# 期待値は #7 マージ前の main c02fa9d（c02fa9d75e1433c84f755b569b9d506f70f2a398）の
+# llm_daily_loop.py を、下の3入力で実行して保存した。git の履歴は見ない。
+_THREE_CASES_PATH = Path(__file__).resolve().parent / "fixtures" / "three_cases_c02fa9d.json"
+_THREE_CASES = json.loads(_THREE_CASES_PATH.read_text(encoding="utf-8"))
 
 
 class ClaudeMatchesMainTest(unittest.TestCase):
@@ -966,6 +974,11 @@ class ClaudeMatchesMainTest(unittest.TestCase):
         return code, buf.getvalue(), m.read_log(self.log), m.read_runs(self.runs)
 
     def test_three_cases_match_main_rows_and_exit(self):
+        """ticker が null、ticker 欠落、score がリスト。行数・全列・exit は c02fa9d の期待値。"""
+        self.assertEqual(
+            _THREE_CASES["source_commit"],
+            "c02fa9d75e1433c84f755b569b9d506f70f2a398",
+        )
         other = {
             "ticker": None, "lean": "up", "score": 0.80, "direction": "up",
             "catalyst_type": "earnings", "thesis": "別",
@@ -974,27 +987,27 @@ class ClaudeMatchesMainTest(unittest.TestCase):
         del missing["ticker"]
         listed = self.pred(ticker=self.b, score=[0.2, 0.3])
         cases = [
-            [self.pred(), other],
-            [self.pred(), missing],
-            [self.pred(), listed],
+            ("ticker_null", [self.pred(), other]),
+            ("ticker_missing", [self.pred(), missing]),
+            ("score_list", [self.pred(), listed]),
         ]
-        for payload in cases:
+        expected_by_name = {case["name"]: case for case in _THREE_CASES["cases"]}
+        self.assertEqual(set(expected_by_name), {"ticker_null", "ticker_missing", "score_list"})
+        for name, payload in cases:
             for path in (self.log, self.runs):
                 if os.path.exists(path):
                     os.remove(path)
             code, _out, rows, runs = self.drive(payload)
-            main_log = os.path.join(self.tmp.name, "main.csv")
-            if os.path.exists(main_log):
-                os.remove(main_log)
-            main_code, main_rows = _run_origin_main(payload, self.ctx, main_log)
+            expected = expected_by_name[name]
             claude = [r for r in rows if r["strategy_tag"] == "llm_catalyst"]
-            self.assertEqual(code, main_code, payload)
-            self.assertEqual(claude, main_rows, payload)
+            self.assertEqual(code, expected["exit_code"], name)
+            self.assertEqual(len(claude), expected["row_count"], name)
+            self.assertEqual(claude, expected["rows"], name)
             grok_rows = [r for r in rows if r["strategy_tag"] == "grok_catalyst"]
-            self.assertEqual(grok_rows, [], payload)
+            self.assertEqual(grok_rows, [], name)
             grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
-            self.assertEqual(grok["status"], "error", payload)
-            self.assertEqual(grok["reason"], "TypeError", payload)
+            self.assertEqual(grok["status"], "error", name)
+            self.assertEqual(grok["reason"], "TypeError", name)
 
     def test_unhashable_ticker_and_non_dict_do_not_crash_claude(self):
         payloads = [

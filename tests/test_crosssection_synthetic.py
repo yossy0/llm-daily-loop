@@ -48,13 +48,16 @@ MASTER_COLS = [
     "net_return_pct", "hit", "exit_reason", "notes", "raw_return_pct",
 ]
 
+# n>=2 の t は数値。n<2 の ■4 は「（計算不能）」。どちらも同じ行から読む。
+_T_TOKEN = r"(?:（計算不能）|[+-]?(?:\d+(?:\.\d+)?|nan|inf))"
 _SPREAD_RE = re.compile(
     r"long-short スプレッド.*?平均\s*"
     r"([+-]?(?:\d+(?:\.\d+)?|nan|inf))%"
-    r"\s+t=([+-]?(?:\d+(?:\.\d+)?|nan|inf))"
+    rf"\s+t=({_T_TOKEN})"
     r"\s+\(n=(\d+)日\)",
     re.IGNORECASE,
 )
+_T_UNDEFINED = "（計算不能）"
 _PLUS_RE = re.compile(r"プラスの日:\s*(\d+)/(\d+)")
 
 
@@ -67,6 +70,7 @@ class CrossSection:
     plus_n: int | None
     stdout: str
     n_spread_lines: int
+    t_text: str | None = None
 
 
 def business_days(start: str, n: int) -> list[str]:
@@ -160,14 +164,17 @@ def parse_cross_section(stdout: str) -> CrossSection:
     if len(found) != 1:
         return CrossSection(None, None, None, None, None, stdout, len(found))
     m = found[0]
+    t_text = m.group(2)
+    t_num = None if t_text == _T_UNDEFINED else _parse_printed_number(t_text)
     return CrossSection(
         spread=_parse_printed_number(m.group(1)),
-        t=_parse_printed_number(m.group(2)),
+        t=t_num,
         n=int(m.group(3)),
         plus=int(plus.group(1)) if plus else None,
         plus_n=int(plus.group(2)) if plus else None,
         stdout=stdout,
         n_spread_lines=1,
+        t_text=t_text,
     )
 
 
@@ -209,9 +216,10 @@ def _excerpt(stdout: str) -> str:
 def _fmt(result: CrossSection) -> str:
     if result.spread is None and result.n is None:
         return "スプレッド行なし（検定不能または未出力）"
+    shown = result.t_text if result.t_text is not None else result.t
     return (
         f"スプレッド={result.spread} n={result.n} "
-        f"プラス={result.plus}/{result.plus_n} t={result.t}"
+        f"プラス={result.plus}/{result.plus_n} t={shown}"
     )
 
 
@@ -250,6 +258,9 @@ def _problems(
             f"t={result.t}（独立計算 {t_value:.6f}、"
             f"表示が小数2桁のため許容 {T_PRINT_ABS}）"
         )
+    # 1日だけのデータは t を数値にしない。spread / n / plus の確認はそのまま。
+    if n == 1 and result.t_text != _T_UNDEFINED:
+        problems.append(f"t={result.t_text}（n=1 の ■4 は{_T_UNDEFINED}）")
     return problems
 
 

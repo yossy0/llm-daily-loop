@@ -651,6 +651,8 @@ def month_spent_usd(run_rows, month):
     """当月累計。ticks がある行は実請求。ticks が無く estimate_counts=yes の行は見込みを足す。
 
     読めない値・整数でない ticks・負の値は CostLedgerError。
+    ticks が空で見込み額がある行は、started_at_utc が読めなければ CostLedgerError。
+    費用も見込みも無い行は、started_at_utc が空でもエラーにしない。
     """
     total = 0.0
     for r in run_rows:
@@ -675,6 +677,10 @@ def month_spent_usd(run_rows, month):
             # 当月以外でも、書いてある ticks が壊れていれば台帳全体を信用しない。
             if ticks is None and (r.get("cost_in_usd_ticks") or "").strip():
                 raise CostLedgerError("ticks")
+            # 見込みがあるのに日付が読めない行は、当月に入るか分からないので台帳エラー。
+            # Grok だけがこの例外で止まる。費用も見込みも無い行はここで抜けて止めない。
+            if started_at is None and ticks is None and est_flag == "yes" and est_raw:
+                raise CostLedgerError("started_at")
             continue
         if ticks is not None:
             total += ticks / TICKS_PER_USD
