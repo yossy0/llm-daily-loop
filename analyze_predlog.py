@@ -101,12 +101,16 @@ def _print_cross_section(rows):
     print("   使用列: raw_return_pct（方向で符号を変えない生リターン。flat を含む）")
     spreads = cross_section_spreads(rows)
     if spreads:
-        sd = st.stdev(spreads) if len(spreads) >= 2 else 0.0
+        # n<2 は JS の crossSectionT と同じく計算不能。tstat() は 0.0 のまま。
         # sd がちょうど 0 の t=+0.00 は P0 が見ている。0 より大きく 1e-12 未満だけ計算不能。
-        if 0 < sd < TSTAT_SD_MIN:
+        if len(spreads) < 2:
             t_text = format_t(spreads)
         else:
-            t_text = f"{tstat(spreads):+.2f}"
+            sd = st.stdev(spreads)
+            if 0 < sd < TSTAT_SD_MIN:
+                t_text = format_t(spreads)
+            else:
+                t_text = f"{tstat(spreads):+.2f}"
         print(f"   long-short スプレッド（up群 − down群）: 平均 {st.mean(spreads):+.3f}%"
               f"   t={t_text}  (n={len(spreads)}日)")
         print(f"   プラスの日: {sum(1 for x in spreads if x>0)}/{len(spreads)}")

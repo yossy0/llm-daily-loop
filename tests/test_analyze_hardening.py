@@ -171,6 +171,22 @@ def test_tiny_positive_sd_is_undefined_on_cross_section_line():
     assert not re.search(r"t=[+-]?\d", line)
 
 
+def test_single_day_cross_section_is_undefined():
+    """クロスセクションが1日だけなら、JS と同じく t は計算不能。判定の ○× は平均の符号のまま。"""
+    rows = [
+        _pair("2026-03-02", "up", 1.0),
+        _pair("2026-03-02", "down", -1.0),
+    ]
+    text = _capture_analyze(rows)
+    line = next(ln for ln in text.splitlines() if "long-short スプレッド" in ln)
+    assert "（計算不能）" in line
+    assert "t=+0.00" not in line
+    assert "(n=1日)" in line
+    assert "平均 +2.000%" in line
+    assert "○ 銘柄選択に実力あり" in text
+    assert tstat([2.0]) == 0.0
+
+
 def test_exact_zero_sd_still_prints_signed_zero():
     rows = []
     for day in ("2026-03-02", "2026-03-03"):
