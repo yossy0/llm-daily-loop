@@ -590,6 +590,116 @@ def test_cost_cap_near_twenty(monkeypatch, tmp_path):
     assert _arm(out["rows"], "llm_catalyst")
 
 
+def _load_main():
+    import importlib.util
+    dest = Path("/tmp/llm_daily_loop_main_1ce4e51.py")
+    if not dest.exists() or dest.stat().st_size == 0:
+        dest.write_bytes(subprocess.check_output(
+            ["git", "show", f"{MAIN_SHA}:llm_daily_loop.py"], cwd=ROOT,
+        ))
+    spec = importlib.util.spec_from_file_location("verify_main_loop_claude", dest)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _freeze(mod, monkeypatch, when):
+    fixed = when.astimezone(dt.timezone.utc)
+
+    class Frozen(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed.replace(tzinfo=None)
+            return fixed.astimezone(tz)
+
+    monkeypatch.setattr(mod.dt, "datetime", Frozen)
+
+
+def _run_main_claude(monkeypatch, tmp_path, when, payload, tickers):
+    base = _load_main()
+    _freeze(base, monkeypatch, when)
+    session = when.astimezone(ET).date()
+    frame = _frame(session)
+    monkeypatch.setattr(base, "fetch_daily", lambda ts: {t: frame.copy() for t in ts})
+    monkeypatch.setattr(base, "fetch_intraday", lambda ts: {})
+    monkeypatch.setattr(base, "fetch_news", lambda *a, **k: [])
+    monkeypatch.setattr(base, "load_watchlist", lambda: [(t, "b") for t in tickers])
+    monkeypatch.setattr(base.yf, "download", lambda *a, **k: (_ for _ in ()).throw(AssertionError("yf")))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-dummy")
+
+    class _Client:
+        def __init__(self, api_key=None):
+            self.messages = self
+
+        def create(self, **kwargs):
+            return _Msg(payload)
+
+    import anthropic
+    monkeypatch.setattr(anthropic, "Anthropic", _Client)
+    log_path = tmp_path / "main_predictions_log.csv"
+    monkeypatch.setattr(base, "LOG", str(log_path))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        try:
+            base.main()
+            code = 0
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    rows = []
+    if log_path.exists():
+        with log_path.open(newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.DictReader(fh) if r.get("strategy_tag", "llm_catalyst") == "llm_catalyst"]
+    keep = ("pred_id", "ticker", "horizon", "lean", "score", "direction", "strategy_tag", "status")
+    slim = [{k: r.get(k, "") for k in keep} for r in rows]
+    return {"rows": slim, "code": code, "stdout": buf.getvalue()}
+
+
+@pytest.mark.parametrize("name,second", [
+    ("ticker-null", {"ticker": None, "lean": "up", "score": 0.8, "direction": "up"}),
+    ("ticker-missing", {"lean": "up", "score": 0.8, "direction": "up"}),
+    ("score-list", {"ticker": "AMD", "lean": "up", "score": [0.8], "direction": "up"}),
+    ("ticker-off-list", {"ticker": "NOTONLIST", "lean": "up", "score": 0.8, "direction": "up"}),
+])
+def test_claude_arm_matches_main_on_mixed_elements(monkeypatch, tmp_path, name, second):
+    when = dt.datetime(2026, 12, 23, 8, 0, tzinfo=ET)
+    payload = json.dumps([_item("NVDA"), second], ensure_ascii=False)
+    tickers = ("NVDA", "AMD")
+    head = _run(
+        monkeypatch, tmp_path, when=when, texts=[payload], key="", tickers=tickers,
+    )
+    main_out = _run_main_claude(monkeypatch, tmp_path, when, payload, tickers)
+    head_rows = [
+        {k: r.get(k, "") for k in ("pred_id", "ticker", "horizon", "lean", "score", "direction", "strategy_tag", "status")}
+        for r in head["rows"] if r["strategy_tag"] == "llm_catalyst"
+    ]
+    assert head["code"] == main_out["code"], (name, head["code"], main_out["code"], head["stdout"], main_out["stdout"])
+    assert len(head_rows) == len(main_out["rows"]), (name, head_rows, main_out["rows"])
+    assert head_rows == main_out["rows"], (name, head_rows, main_out["rows"])
+
+
+def test_spaced_started_at_must_not_call_grok(monkeypatch, tmp_path):
+    """ticks=199500000000。started_at_utc の先頭空白を startswith が落とさないなら、呼ばれた時点で FAIL。"""
+    when = dt.datetime(2026, 12, 23, 8, 0, tzinfo=ET)
+    text = _ledger(
+        loop.RUN_COLS,
+        strategy_tag="grok_catalyst",
+        status="ok",
+        cost_in_usd_ticks="199500000000",
+        estimate_counts="no",
+        started_at_utc=" 2026-12-01T00:00:00Z",
+    )
+    payload = json.dumps([_item("NVDA")])
+    out = _run(
+        monkeypatch, tmp_path, when=when, texts=[payload],
+        grok=[_grok(payload, status="completed")], tickers=("NVDA",), runs_text=text,
+    )
+    assert out["grok_calls"] == [], (
+        "先頭空白の started_at_utc を当月に数えていないため Grok を呼んだ。"
+        f" calls={len(out['grok_calls'])} stdout={out['stdout']}"
+    )
+
+
 def test_claude_rows_match_main_and_cols_unchanged(monkeypatch, tmp_path):
     import importlib.util
     dest = Path("/tmp/llm_daily_loop_main_1ce4e51.py")
