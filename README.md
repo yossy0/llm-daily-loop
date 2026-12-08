@@ -83,3 +83,4 @@ python analyze_predlog.py docs/predictions_log.csv
 かつ**ベータ分離とクロスセクションの両方で付加価値**が確認できるまで、**実弾には進まない**。
 現状は 7セッション・セッション単位 t=−0.08（有意性ゼロ）。
 毎営業日回せば約1.1ヶ月で判定可能。
+判定基準の一次情報は [docs/design/](docs/design/) にある。
