@@ -3,7 +3,7 @@ llm_daily_loop.py — LLM日足ループ（クラウド版・GitHub Actions）
 
 設計:
   * 米国市場の【寄り付き前】(08:30 ET) に実行 → 後知恵バイアス防止
-  * 52銘柄すべてにカタリスト駆動の予測を生成（Claude API）
+  * 52銘柄すべてにカタリスト駆動の予測を生成（Claude API と、同じ入力の Grok API）
       - lean  : 全銘柄に必ず付ける方向の傾き（クロスセクション検定用）
       - score : 確信度 0-1
       - direction: 実際に賭けるか（up/down/flat）＝選別。閾値未満は flat
@@ -14,11 +14,13 @@ llm_daily_loop.py — LLM日足ループ（クラウド版・GitHub Actions）
   * 全行の lean を raw_return_pct（方向で符号を変えない生リターン）に記録する
   * コスト: 往復0.5% + 利益のみ25%課税
 
-秘密情報: ANTHROPIC_API_KEY のみ（環境変数。コードに書かない）
+秘密情報: ANTHROPIC_API_KEY と XAI_API_KEY（環境変数。コードにもログにも書かない）
 """
 from __future__ import annotations
 
-import csv, json, os, sys, datetime as dt
+import csv, hashlib, json, math, os, sys, datetime as dt
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -36,6 +38,51 @@ ROUND_TRIP_COST = 0.5      # 往復%
 TAX = 0.25                 # 利益のみ課税
 SCORE_THRESHOLD = 0.60     # これ未満は flat（見送り）。選別を維持する
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6")
+CLAUDE_STRATEGY = "llm_catalyst"
+
+# Grok アーム。モデル名と reasoning effort は固定。
+# Model name `grok-4.7`、reasoning efforts に medium（未指定時の default は high）。
+# https://docs.grok.com/developers/models/grok-4.7
+# Responses API の指定は reasoning.effort。
+# https://docs.grok.com/developers/model-capabilities/text/reasoning
+GROK_MODEL = "grok-4.7"
+GROK_REASONING_EFFORT = "medium"
+GROK_STRATEGY = "grok_catalyst"
+XAI_RESPONSES_URL = "https://api.x.ai/v1/responses"
+# 公式例の timeout は 3600 秒。ここは呼び出しを打ち切る秒数。時間切れ時に課金されるかは未確認。
+GROK_HTTP_TIMEOUT_SEC = 600
+# 当月の実請求＋今回見込みがこの額を超えるなら Grok を呼ばない。月が変われば 0 から。
+GROK_MONTHLY_CAP_USD = 20.0
+# 実請求は usage.cost_in_usd_ticks。1 USD = 10^10 ticks。
+# https://docs.grok.com/developers/cost-tracking
+TICKS_PER_USD = 10_000_000_000
+# 単価 USD / 1M tokens。prompt 200k 未満と以上。キャッシュ割引は見込みに入れない。
+# https://docs.grok.com/developers/models/grok-4.7
+# Reasoning tokens は completion と同じ単価。
+# https://docs.grok.com/developers/pricing
+GROK_LONG_CONTEXT_TOKENS = 200_000
+GROK_PRICE_INPUT_PER_M = 2.00
+GROK_PRICE_OUTPUT_PER_M = 6.00
+GROK_PRICE_INPUT_LONG_PER_M = 4.00
+GROK_PRICE_OUTPUT_LONG_PER_M = 12.00
+# max_output_tokens は送らない（推論トークンが上限に入るかは未確認）。見込み専用。
+GROK_EST_OUTPUT_TOKENS = 16_000
+
+RUNS = os.path.join(HERE, "docs", "arm_runs.csv")
+RUN_COLS = [
+    "recorded_at_utc", "session_date", "strategy_tag", "status", "reason",
+    "cost_in_usd_ticks", "estimated_cost_usd", "estimate_counts",
+    "model_requested", "model_returned", "prompt_sha256",
+    "started_at_utc", "finished_at_utc", "tools_specified",
+    "x_search_calls", "web_search_calls", "citation_count",
+]
+
+# 新規行の direction を既存の値域へ寄せる。前後空白と大文字小文字は無視する。
+_DIRECTION_MAP = {
+    "up": "up", "long": "up", "buy": "up",
+    "down": "down", "short": "down", "sell": "down",
+    "flat": "flat", "hold": "flat", "neutral": "flat",
+}
 
 COLS = ["pred_id","predict_date_jst","session_date","market","ticker","corr_bucket",
         "strategy_tag","lean","score","direction","entry_ref","target_pct","stop_pct",
@@ -167,13 +214,8 @@ SYSTEM = """あなたは米国株のデイトレード予測を行う定量ア�
 必ず JSON配列のみを出力し、説明文は付けないでください。"""
 
 
-def predict(ctx, session_date, regime_hint=""):
-    from anthropic import Anthropic
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if not key:
-        raise RuntimeError("ANTHROPIC_API_KEY が未設定です（GitHub Secrets に登録してください）")
-    client = Anthropic(api_key=key)
-
+def build_prediction_user_prompt(ctx, session_date, regime_hint=""):
+    """Claude と Grok が共有するユーザープロンプト。文面はこの関数だけが作る。"""
     lines = []
     for t, d in ctx.items():
         news = " | ".join(d["news"]) if d["news"] else "(ニュース無し)"
@@ -185,19 +227,345 @@ def predict(ctx, session_date, regime_hint=""):
             '\n\n出力形式（JSON配列のみ）:\n'
             '[{"ticker":"NVDA","lean":"up","score":0.72,"direction":"up",'
             '"catalyst_type":"earnings","thesis":"..."}]')
+    return user
 
-    msg = client.messages.create(model=MODEL, max_tokens=8000,
-                                 system=SYSTEM,
-                                 messages=[{"role": "user", "content": user}])
-    txt = msg.content[0].text.strip()
+
+def claude_request_kwargs(user_prompt):
+    """messages.create に渡す引数。テストがこの辞書を Grok の body と比較する。"""
+    return {
+        "model": MODEL,
+        "max_tokens": 8000,
+        "system": SYSTEM,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+
+
+def prompt_sha256(user_prompt):
+    """両アーム共通。対象バイトは SYSTEM、改行、user_prompt の UTF-8。"""
+    blob = (SYSTEM + "\n" + user_prompt).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def parse_llm_json(txt):
+    txt = txt.strip()
     if txt.startswith("```"):
         txt = txt.split("```")[1]
         txt = txt[4:] if txt.startswith("json") else txt
     try:
-        return json.loads(txt)
+        return json.loads(txt), None
     except json.JSONDecodeError as e:
         print(f"[warn] JSON parse失敗: {e}\n{txt[:400]}")
+        return [], e
+
+
+def predict(ctx, session_date, regime_hint="", client=None, user_prompt=None, captured=None):
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if client is None and not key:
+        raise RuntimeError("ANTHROPIC_API_KEY が未設定です（GitHub Secrets に登録してください）")
+    if client is None:
+        from anthropic import Anthropic
+        client = Anthropic(api_key=key)
+    if user_prompt is None:
+        user_prompt = build_prediction_user_prompt(ctx, session_date, regime_hint)
+    msg = client.messages.create(**claude_request_kwargs(user_prompt))
+    if captured is not None:
+        captured["model"] = getattr(msg, "model", "") or ""
+    data, _err = parse_llm_json(msg.content[0].text)
+    return data
+
+
+def normalize_new_prediction(p):
+    """新規行の lean / score / direction。既存行の読み直しには使わない。
+
+    score が nan / inf / 0〜1 の外なら score は空欄、direction は flat。
+    direction が値域に寄らないときも同じ。キーが無い direction は flat のまま、
+    score が妥当なら score は残す（従来の欠測と同じ）。
+    """
+    lean_raw = str(p.get("lean") or "").strip().lower()
+    lean = lean_raw if lean_raw in ("up", "down") else ""
+
+    if "direction" not in p:
+        direction = "flat"
+        direction_invalid = False
+    else:
+        raw = p.get("direction")
+        if raw is None:
+            direction = None
+            direction_invalid = True
+        else:
+            direction = _DIRECTION_MAP.get(str(raw).strip().lower())
+            direction_invalid = direction is None
+
+    score_invalid = False
+    score_val = parse_score(p.get("score"))
+    if score_val is not None and (
+        not math.isfinite(score_val) or score_val < 0 or score_val > 1
+    ):
+        score_val = None
+        score_invalid = True
+
+    if direction_invalid or score_invalid:
+        direction = "flat"
+        score_s, conf = "", 1
+    elif score_val is None:
+        if direction in ("up", "down"):
+            direction = "flat"
+        score_s, conf = "", 1
+    else:
+        if direction in ("up", "down") and score_val < SCORE_THRESHOLD:
+            direction = "flat"
+        score_s = f"{score_val:.2f}"
+        conf = 3 if score_val >= 0.75 else (2 if score_val >= SCORE_THRESHOLD else 1)
+    return {
+        "lean": lean,
+        "score": score_s,
+        "direction": direction,
+        "confidence": conf,
+        "catalyst_type": p.get("catalyst_type", ""),
+        "thesis": str(p.get("thesis", ""))[:300],
+    }
+
+
+def prediction_identity(strategy_tag, session, ticker, horizon):
+    return (strategy_tag, session, ticker, horizon)
+
+
+def claude_pred_id(session, ticker, horizon):
+    return f"{session}-{ticker}-{horizon}"
+
+
+def grok_pred_id(session, ticker, horizon):
+    return f"{session}-{ticker}-{horizon}-{GROK_STRATEGY}"
+
+
+def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_of,
+                    strategy_tag, model_note, pred_id_for):
+    """正規化済みの予測を 1d / 3d の2行にする。既存の identity があれば足さない。"""
+    n_new = 0
+    if not isinstance(preds, list):
+        raise TypeError(f"予測JSONが配列ではない: {type(preds).__name__}")
+    for p in preds:
+        if not isinstance(p, dict):
+            raise TypeError("予測JSONの要素がオブジェクトではない")
+        t = p.get("ticker")
+        if t not in ctx:
+            continue
+        fields = normalize_new_prediction(p)
+        for h in ("1d", "3d"):
+            pid = pred_id_for(session, t, h)
+            key = prediction_identity(strategy_tag, session, t, h)
+            if pid in seen or key in seen_keys:
+                continue
+            # 3d は「賭け」から外す（測定用に lean/score は残すが direction=flat）
+            row_dir = fields["direction"] if h == "1d" else "flat"
+            rows.append({
+                "pred_id": pid,
+                "predict_date_jst": now.astimezone(JST).strftime("%Y-%m-%d %H:%M"),
+                "session_date": session, "market": "US", "ticker": t,
+                "corr_bucket": bucket_of.get(t, ""), "strategy_tag": strategy_tag,
+                "lean": fields["lean"], "score": fields["score"], "direction": row_dir,
+                "entry_ref": "session_open", "target_pct": "+1.2", "stop_pct": "-0.8",
+                "horizon": h, "confidence": fields["confidence"],
+                "catalyst_type": fields["catalyst_type"], "regime": "",
+                "thesis": fields["thesis"], "status": "open",
+                "actual_open": "", "actual_close": "", "return_pct": "",
+                "net_return_pct": "", "hit": "", "exit_reason": "",
+                "notes": f"model={model_note}", "raw_return_pct": "",
+            })
+            seen.add(pid)
+            seen_keys.add(key)
+            n_new += 1
+    return n_new
+
+
+def grok_request_body(user_prompt):
+    """Responses API。tools / search_parameters / x_search / web_search は置かない。"""
+    return {
+        "model": GROK_MODEL,
+        "reasoning": {"effort": GROK_REASONING_EFFORT},
+        "input": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+
+def estimate_grok_cost_usd(user_prompt):
+    """呼び出し前の見込み。入力文字数をトークン上限とみなし、キャッシュ割引は入れない。"""
+    in_tokens = len(SYSTEM) + len(user_prompt)
+    if in_tokens >= GROK_LONG_CONTEXT_TOKENS:
+        in_price = GROK_PRICE_INPUT_LONG_PER_M
+        out_price = GROK_PRICE_OUTPUT_LONG_PER_M
+    else:
+        in_price = GROK_PRICE_INPUT_PER_M
+        out_price = GROK_PRICE_OUTPUT_PER_M
+    return (in_tokens * in_price + GROK_EST_OUTPUT_TOKENS * out_price) / 1_000_000
+
+
+def grok_output_text(body):
+    """Responses API の output_text。Chat Completions の content[0].text は見ない。"""
+    output = body.get("output") if isinstance(body, dict) else None
+    if not isinstance(output, list):
+        raise ValueError("Responses API の output が配列ではない")
+    texts = []
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if (isinstance(part, dict) and part.get("type") == "output_text"
+                    and isinstance(part.get("text"), str)):
+                texts.append(part["text"])
+    if not texts:
+        raise ValueError("output_text が無い")
+    return "\n".join(texts)
+
+
+def _scrub_secrets(text):
+    for name in ("ANTHROPIC_API_KEY", "XAI_API_KEY"):
+        secret = os.environ.get(name) or ""
+        if secret and secret in text:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def default_xai_transport(body, timeout):
+    key = os.environ.get("XAI_API_KEY") or ""
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        XAI_RESPONSES_URL,
+        data=data,
+        headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"xAI HTTP {e.code}: {_scrub_secrets(detail)}") from None
+    return json.loads(raw)
+
+
+def _usage_dict(body):
+    usage = body.get("usage") if isinstance(body, dict) else None
+    return usage if isinstance(usage, dict) else {}
+
+
+def _ticks(usage):
+    if not isinstance(usage, dict) or "cost_in_usd_ticks" not in usage:
+        return None
+    v = usage.get("cost_in_usd_ticks")
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and v.strip().lstrip("-").isdigit():
+        return int(v.strip())
+    return None
+
+
+def _detail_count(usage, name):
+    if not isinstance(usage, dict):
+        return ""
+    details = usage.get("server_side_tool_usage_details")
+    if not isinstance(details, dict) or name not in details:
+        return ""
+    v = details.get(name)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return ""
+    return str(v)
+
+
+def _citation_count(body):
+    if not isinstance(body, dict) or "citations" not in body:
+        return ""
+    citations = body.get("citations")
+    if isinstance(citations, list):
+        return str(len(citations))
+    return ""
+
+
+def _iso_utc(moment):
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_runs(path):
+    if not path or not os.path.exists(path):
         return []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def append_runs(new_rows, path):
+    if not new_rows:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new_file = (not os.path.exists(path)) or os.path.getsize(path) == 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=RUN_COLS, extrasaction="ignore")
+        if new_file:
+            w.writeheader()
+        for r in new_rows:
+            w.writerow({c: r.get(c, "") for c in RUN_COLS})
+
+
+def month_spent_usd(run_rows, month):
+    """当月累計。ticks がある行は実請求。ticks が無く estimate_counts=yes の行は見込みを足す。"""
+    total = 0.0
+    for r in run_rows:
+        started = r.get("started_at_utc") or ""
+        if not started.startswith(month):
+            continue
+        ticks = (r.get("cost_in_usd_ticks") or "").strip()
+        if ticks:
+            try:
+                total += int(ticks) / TICKS_PER_USD
+            except ValueError:
+                continue
+        elif (r.get("estimate_counts") or "") == "yes":
+            est = (r.get("estimated_cost_usd") or "").strip()
+            try:
+                total += float(est) if est else 0.0
+            except ValueError:
+                continue
+    return total
+
+
+def blank_run(session, strategy, status, reason, **extra):
+    row = {c: "" for c in RUN_COLS}
+    row["session_date"] = session
+    row["strategy_tag"] = strategy
+    row["status"] = status
+    row["reason"] = reason
+    row.update(extra)
+    return row
+
+
+def arm_already_logged(rows, session, strategy_tag):
+    return any(
+        r.get("session_date") == session and r.get("strategy_tag") == strategy_tag
+        for r in rows
+    )
+
+
+def guard_skip_reason(et, weekday, before_open, already):
+    if not weekday:
+        return "平日ではない"
+    if not is_nyse_session(et.date()):
+        return "NYSE休場"
+    if not before_open:
+        return "寄り付き後"
+    if already:
+        return "当日足あり"
+    return ""
 
 
 # ─────────────────────────── 採点 ───────────────────────────
@@ -561,11 +929,155 @@ def smoke_test():
     print("[smoke] ✓ APIキー・モデル・JSON出力すべて正常。ログは未変更。")
 
 
-def main():
+def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
+                  claude_existed, grok_existed, ctx, user_prompt, rows, seen,
+                  seen_keys, now, bucket_of, clock, xai_transport, run_rows, runs_path):
+    """Grok だけを実行する。例外は呼び出し側が握る。Claude の行は触らない。"""
+    recorded = _iso_utc(clock())
+
+    def add(status, reason, **extra):
+        extra.setdefault("recorded_at_utc", recorded)
+        extra.setdefault("tools_specified", "no")
+        run_rows.append(blank_run(session, GROK_STRATEGY, status, reason, **extra))
+        print(f"[llm_loop] Grokアーム: {status} {reason}".rstrip())
+
+    if not allowed:
+        add("skipped", guard_skip_reason(et, weekday, before_open, already), tools_specified="")
+        return 0
+    if grok_existed:
+        add("skipped", "当日の grok_catalyst 行が既にあるため API を呼ばない", tools_specified="")
+        return 0
+    if claude_existed:
+        add("skipped", "同日再実行のため Grok だけを再呼び出ししない", tools_specified="")
+        return 0
+    if user_prompt is None or ctx is None:
+        add("skipped", "共有コンテキストが無いため Grok を呼ばない", tools_specified="")
+        return 0
+
+    prompt_hash = prompt_sha256(user_prompt)
+    key = (os.environ.get("XAI_API_KEY") or "").strip()
+    if not key:
+        add("skipped", "鍵なし", prompt_sha256=prompt_hash, model_requested=GROK_MODEL)
+        return 0
+
+    estimate = estimate_grok_cost_usd(user_prompt)
+    estimate_s = f"{estimate:.6f}"
+    month = recorded[:7]
+    spent = month_spent_usd(read_runs(runs_path), month)
+    if spent + estimate > GROK_MONTHLY_CAP_USD:
+        add(
+            "skipped",
+            f"当月累計 {spent:.4f} USD + 今回見込み {estimate:.4f} USD が "
+            f"{GROK_MONTHLY_CAP_USD:.0f} USD を超える",
+            estimated_cost_usd=estimate_s, estimate_counts="no",
+            prompt_sha256=prompt_hash, model_requested=GROK_MODEL,
+        )
+        return 0
+
+    fresh = clock()
+    if fresh.tzinfo is None:
+        fresh = fresh.replace(tzinfo=dt.timezone.utc)
+    fresh_et = fresh.astimezone(ET)
+    if fresh_et.date() != et.date() or fresh_et.time() >= dt.time(9, 30):
+        add(
+            "skipped", "寄り付き後（呼び出し直前の再判定）",
+            estimated_cost_usd=estimate_s, estimate_counts="no",
+            prompt_sha256=prompt_hash, model_requested=GROK_MODEL,
+        )
+        return 0
+
+    body = grok_request_body(user_prompt)
+    started = _iso_utc(clock())
+    try:
+        if xai_transport is not None:
+            resp = xai_transport(body)
+        else:
+            resp = default_xai_transport(body, GROK_HTTP_TIMEOUT_SEC)
+        finished = _iso_utc(clock())
+    except Exception as e:
+        finished = _iso_utc(clock())
+        if isinstance(e, TimeoutError):
+            reason = "時間切れ"
+        else:
+            reason = _scrub_secrets(f"{type(e).__name__}: {e}")
+        add(
+            "error", reason,
+            estimated_cost_usd=estimate_s, estimate_counts="yes",
+            prompt_sha256=prompt_hash, model_requested=GROK_MODEL,
+            started_at_utc=started, finished_at_utc=finished,
+        )
+        return 0
+
+    usage = _usage_dict(resp)
+    ticks = _ticks(usage)
+    parse_err = None
+    preds = []
+    try:
+        text = grok_output_text(resp)
+    except ValueError as e:
+        parse_err = str(e)
+    else:
+        preds, err = parse_llm_json(text)
+        if err is not None:
+            parse_err = f"JSON parse失敗: {err}"
+            preds = []
+        elif not isinstance(preds, list):
+            parse_err = "予測JSONが配列ではない"
+            preds = []
+
+    before = len(rows)
+    row_err = None
+    if parse_err is None:
+        try:
+            append_arm_rows(
+                rows, seen, seen_keys, preds, ctx,
+                session=session, now=now, bucket_of=bucket_of,
+                strategy_tag=GROK_STRATEGY, model_note=GROK_MODEL,
+                pred_id_for=grok_pred_id,
+            )
+        except Exception as e:
+            row_err = _scrub_secrets(f"{type(e).__name__}: {e}")
+    n_new = len(rows) - before
+    reason = parse_err or row_err or ""
+    returned = ""
+    if isinstance(resp, dict) and isinstance(resp.get("model"), str):
+        returned = resp["model"]
+    add(
+        "error" if reason else "ok", reason,
+        cost_in_usd_ticks="" if ticks is None else str(ticks),
+        estimated_cost_usd=estimate_s,
+        estimate_counts="yes" if ticks is None else "no",
+        model_requested=GROK_MODEL, model_returned=returned,
+        prompt_sha256=prompt_hash,
+        started_at_utc=started, finished_at_utc=finished,
+        x_search_calls=_detail_count(usage, "x_search_calls"),
+        web_search_calls=_detail_count(usage, "web_search_calls"),
+        citation_count=_citation_count(resp),
+    )
+    return n_new
+
+
+def main(now=None, clock=None, anthropic_client=None, xai_transport=None,
+         log_path=None, runs_path=None):
+    """now はセッション判定の時刻。clock は Grok 直前の再判定と実行記録の時刻。
+
+    anthropic_client は messages.create を持つオブジェクト。
+    xai_transport は grok_request_body の辞書を受けて Responses API の辞書を返す。
+    どちらも未指定なら本番のクライアントを使う。
+    """
     if "--smoke" in sys.argv:
         smoke_test()
         return
-    now = dt.datetime.now(dt.timezone.utc)
+    if clock is None:
+        def clock():
+            return dt.datetime.now(dt.timezone.utc)
+    if now is None:
+        now = clock()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    log_path = log_path or LOG
+    runs_path = runs_path or RUNS
+
     et = now.astimezone(ET)
     session = et.date().isoformat()
 
@@ -576,8 +1088,13 @@ def main():
     print(f"[llm_loop] 日足取得 {len(daily)}/{len(tickers)} 銘柄 / "
           f"日中足取得 {len(intraday)}/{len(tickers)} 銘柄")
 
-    rows = read_log()
+    rows = read_log(log_path)
     seen = {r["pred_id"] for r in rows}
+    seen_keys = {
+        prediction_identity(r.get("strategy_tag", ""), r.get("session_date", ""),
+                            r.get("ticker", ""), r.get("horizon", ""))
+        for r in rows
+    }
 
     # ── 採点（先に実行）。未確定の当日足は score_rows 側で除外する ──
     raw_before = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip())
@@ -585,71 +1102,98 @@ def main():
     n_raw = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip()) - raw_before
 
     # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし かつ NYSE 立会日）──
-    n_new = 0
     # already は prediction_allowed 内で、確定足に絞る前の daily を見る。
     allowed, weekday, before_open, already = prediction_allowed(et, session, daily)
+    # このプロセスが始まった時点の行。保存後にフラグを取り直さない。
+    claude_existed = arm_already_logged(rows, session, CLAUDE_STRATEGY)
+    grok_existed = arm_already_logged(rows, session, GROK_STRATEGY)
 
     predict_error = None
-    try:
-        if allowed:
+    run_rows = []
+    recorded = _iso_utc(now)
+    ctx = None
+    user_prompt = None
+    n_new = 0
+    n_grok = 0
+    bucket_of = dict(wl)
+
+    if not allowed:
+        reason = guard_skip_reason(et, weekday, before_open, already)
+        print(f"[llm_loop] Claudeアームをスキップ: {reason}")
+        run_rows.append(blank_run(
+            session, CLAUDE_STRATEGY, "skipped", reason, recorded_at_utc=recorded,
+        ))
+    elif claude_existed:
+        reason = "同日の llm_catalyst 行が既にあるため API を呼ばない"
+        print(f"[llm_loop] Claudeアームをスキップ: {reason}")
+        run_rows.append(blank_run(
+            session, CLAUDE_STRATEGY, "skipped", reason, recorded_at_utc=recorded,
+        ))
+    else:
+        started = ""
+        captured = {}
+        try:
             ctx = build_context(wl, daily)
-            try:
-                preds = predict(ctx, session)
-            except Exception as e:
-                # キー値は出さない。採点結果は finally で保存する。
-                predict_error = e
-                preds = []
-                print(f"[llm_loop] 予測に失敗したため新規行は作りません: {type(e).__name__}: {e}")
-            if predict_error is None:
-                bucket_of = dict(wl)
-                for p in preds:
-                    t = p.get("ticker")
-                    if t not in ctx:
-                        continue
-                    lean_raw = str(p.get("lean") or "").strip().lower()
-                    lean = lean_raw if lean_raw in ("up", "down") else ""
-                    score_val = parse_score(p.get("score"))
-                    direction = p.get("direction", "flat")
-                    if score_val is None:
-                        if direction in ("up", "down"):
-                            direction = "flat"  # 確信度が無い賭けは作らない
-                    elif direction in ("up", "down") and score_val < SCORE_THRESHOLD:
-                        direction = "flat"      # 閾値未満は見送り（選別を維持）
-                    if score_val is None:
-                        score_s, conf = "", 1
-                    else:
-                        score_s = f"{score_val:.2f}"
-                        conf = 3 if score_val >= 0.75 else (2 if score_val >= SCORE_THRESHOLD else 1)
-                    for h in ("1d", "3d"):
-                        pid = f"{session}-{t}-{h}"
-                        if pid in seen:
-                            continue
-                        # 3d は「賭け」から外す（測定用に lean/score は残すが direction=flat）
-                        row_dir = direction if h == "1d" else "flat"
-                        rows.append({
-                            "pred_id": pid,
-                            "predict_date_jst": now.astimezone(JST).strftime("%Y-%m-%d %H:%M"),
-                            "session_date": session, "market": "US", "ticker": t,
-                            "corr_bucket": bucket_of.get(t, ""), "strategy_tag": "llm_catalyst",
-                            "lean": lean, "score": score_s, "direction": row_dir,
-                            "entry_ref": "session_open", "target_pct": "+1.2", "stop_pct": "-0.8",
-                            "horizon": h, "confidence": conf,
-                            "catalyst_type": p.get("catalyst_type", ""), "regime": "",
-                            "thesis": str(p.get("thesis", ""))[:300], "status": "open",
-                            "actual_open": "", "actual_close": "", "return_pct": "",
-                            "net_return_pct": "", "hit": "", "exit_reason": "",
-                            "notes": f"model={MODEL}", "raw_return_pct": "",
-                        })
-                        seen.add(pid)
-                        n_new += 1
+            user_prompt = build_prediction_user_prompt(ctx, session)
+            started = _iso_utc(clock())
+            preds = predict(ctx, session, client=anthropic_client, user_prompt=user_prompt,
+                            captured=captured)
+            finished = _iso_utc(clock())
+            n_new = append_arm_rows(
+                rows, seen, seen_keys, preds, ctx,
+                session=session, now=now, bucket_of=bucket_of,
+                strategy_tag=CLAUDE_STRATEGY, model_note=MODEL,
+                pred_id_for=claude_pred_id,
+            )
+            run_rows.append(blank_run(
+                session, CLAUDE_STRATEGY, "ok", "",
+                recorded_at_utc=recorded, model_requested=MODEL,
+                model_returned=captured.get("model") or "",
+                prompt_sha256=prompt_sha256(user_prompt),
+                started_at_utc=started, finished_at_utc=finished,
+            ))
+        except Exception as e:
+            predict_error = e
+            finished = _iso_utc(clock())
+            message = _scrub_secrets(f"{type(e).__name__}: {e}")
+            print(f"[llm_loop] 予測に失敗したため新規行は作りません: {message}")
+            run_rows.append(blank_run(
+                session, CLAUDE_STRATEGY, "error", message,
+                recorded_at_utc=recorded, model_requested=MODEL,
+                prompt_sha256=prompt_sha256(user_prompt) if user_prompt is not None else "",
+                started_at_utc=started, finished_at_utc=finished,
+            ))
+
+    try:
+        write_log(rows, log_path)
+        try:
+            n_grok = _run_grok_arm(
+                allowed=allowed, et=et, session=session, weekday=weekday,
+                before_open=before_open, already=already,
+                claude_existed=claude_existed, grok_existed=grok_existed,
+                ctx=ctx, user_prompt=user_prompt, rows=rows, seen=seen,
+                seen_keys=seen_keys, now=now, bucket_of=bucket_of, clock=clock,
+                xai_transport=xai_transport, run_rows=run_rows, runs_path=runs_path,
+            )
+        except Exception as e:
+            message = _scrub_secrets(f"{type(e).__name__}: {e}")
+            print(f"[llm_loop] Grokアーム: error {message}")
+            run_rows.append(blank_run(
+                session, GROK_STRATEGY, "error", message, recorded_at_utc=_iso_utc(clock()),
+            ))
+        write_log(rows, log_path)
     finally:
-        write_log(rows)
+        try:
+            append_runs(run_rows, runs_path)
+        except Exception as e:
+            print(f"[llm_loop] 実行記録を書けませんでした: {type(e).__name__}")
 
     closed = sum(1 for r in rows if r["status"] == "closed")
     print(f"[llm_loop] session={session} ET={et:%H:%M} weekday={weekday} "
           f"before_open={before_open} already_open={already}")
     print(f"[llm_loop] 新規予測 {n_new} 行 / 今回採点 {n_scored} 行 / "
           f"raw_return_pct 新規 {n_raw} 行 / 累計 {len(rows)} 行 (closed={closed})")
+    print(f"[llm_loop] Grok新規 {n_grok} 行")
     if predict_error is not None:
         sys.exit(1)
 

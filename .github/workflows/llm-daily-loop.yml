@@ -4,7 +4,8 @@ name: llm-daily-loop
 #   cron 05:05 UTC = 01:05 ET(夏) / 00:05 ET(冬)。いずれも 09:30 ET より前。
 #   旧 08:05 UTC は開始が中央値で約5.5時間遅れ、寄り付き前後にずれて
 #   新規予測が欠ける日があった。三重ガード（平日・寄り前・当日足なし）は
-#   スクリプト側のまま。遅延が夏は約8.5時間、冬は約9.5時間を超えると、
+#   スクリプト側のまま（平日・寄り前・当日足なし・NYSE終日休場）。
+#   遅延が夏は約8.5時間、冬は約9.5時間を超えると、
 #   その回は予測を作らない。
 # 公開リポジトリで60日活動が無いと GitHub が schedule を止める。
 # 止まったあとの再開は Actions 画面の Enable workflow が必要。
@@ -38,8 +39,10 @@ jobs:
 
       - name: Run LLM daily loop
         id: loop
+        timeout-minutes: 30
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
           CLAUDE_MODEL: claude-sonnet-4-6
         run: |
           if [ "${{ inputs.smoke }}" = "true" ]; then
@@ -54,11 +57,28 @@ jobs:
           git config user.name  "llm-loop-bot"
           git config user.email "actions@users.noreply.github.com"
           git add docs/predictions_log.csv
+          if [ -f docs/arm_runs.csv ]; then
+            git add docs/arm_runs.csv
+          fi
           if git diff --staged --quiet; then
             echo "no changes"
           else
             git commit -m "llm log update: $(date -u +%FT%TZ)"
-            git push
+            branch="${GITHUB_REF_NAME:-main}"
+            ok=0
+            for delay in 0 4 8 16; do
+              if [ "$delay" -gt 0 ]; then
+                sleep "$delay"
+              fi
+              if git pull --rebase origin "$branch" && git push origin "HEAD:${branch}"; then
+                ok=1
+                break
+              fi
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "push failed"
+              exit 1
+            fi
           fi
 
       - name: Fail the job if the loop failed
