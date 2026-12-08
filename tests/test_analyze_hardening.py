@@ -135,3 +135,104 @@ def test_tiny_sd_is_undefined_and_matches_javascript():
     wide = tstat_or_none([0.0, 1e-6])
     assert wide is not None
     assert abs(wide - _js_eval("tstatOrNone", [0.0, 1e-6])) < 1e-6
+
+
+def _capture_analyze(rows, label="t"):
+    buf = io.StringIO()
+    with contextlib_stdout(buf):
+        analyze_predlog.analyze(rows, label)
+    return buf.getvalue()
+
+
+def _pair(day, lean, raw, tag="llm_catalyst", horizon="1d"):
+    return {
+        "pred_id": f"{day}-{lean}-{horizon}-{tag.strip() or 'x'}",
+        "session_date": day,
+        "horizon": horizon,
+        "strategy_tag": tag,
+        "lean": lean,
+        "direction": "flat",
+        "score": "0.40",
+        "raw_return_pct": f"{raw:.16f}",
+    }
+
+
+def test_tiny_positive_sd_is_undefined_on_cross_section_line():
+    ups = [0.001, 0.0010000000000002, 0.0009999999999999, 0.0010000000000001]
+    days = ["2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05"]
+    rows = []
+    for day, up in zip(days, ups):
+        rows.append(_pair(day, "up", up))
+        rows.append(_pair(day, "down", 0.0))
+    text = _capture_analyze(rows)
+    line = next(ln for ln in text.splitlines() if "long-short スプレッド" in ln)
+    assert "計算不能" in line
+    assert "t=+0.00" not in line
+    assert not re.search(r"t=[+-]?\d", line)
+
+
+def test_exact_zero_sd_still_prints_signed_zero():
+    rows = []
+    for day in ("2026-03-02", "2026-03-03"):
+        rows.append(_pair(day, "up", 1.0))
+        rows.append(_pair(day, "down", -1.0))
+    text = _capture_analyze(rows)
+    line = next(ln for ln in text.splitlines() if "long-short スプレッド" in ln)
+    assert "t=+0.00" in line
+    assert "(n=2日)" in line
+    assert "計算不能" not in line
+
+
+def test_spaced_strategy_tag_is_one_arm_in_python_and_javascript():
+    rows = [
+        {"strategy_tag": " llm_catalyst", "pred_id": "p1", "marker": 1},
+        {"strategy_tag": "llm_catalyst", "pred_id": "p1", "marker": 2},
+        {"strategy_tag": "grok_catalyst", "pred_id": "p1", "marker": 3},
+    ]
+    kept, dropped = dedupe_rows(rows)
+    assert dropped == 1
+    assert [r["marker"] for r in kept] == [1, 3]
+    assert {analyze_predlog.strategy_tag_of(r) for r in kept} == {
+        "llm_catalyst", "grok_catalyst",
+    }
+    text = HTML.read_text(encoding="utf-8")
+    src = text[text.index("function mean("):text.index("function pct(")]
+    script = src + (
+        "\nconst rows = " + json.dumps(rows) + ";\n"
+        "const d = dedupeRows(rows);\n"
+        "process.stdout.write(JSON.stringify({"
+        "dropped: d.dropped,"
+        "markers: d.kept.map(r => r.marker),"
+        "tags: d.kept.map(tagOf)"
+        "}));\n"
+    )
+    got = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+    assert got["dropped"] == 1
+    assert got["markers"] == [1, 3]
+    assert got["tags"] == ["llm_catalyst", "grok_catalyst"]
+
+    days = ["2026-03-02", "2026-03-03"]
+    mixed = []
+    for day in days:
+        mixed.append(_pair(day, "up", 1.0, " llm_catalyst"))
+        mixed.append(_pair(day, "down", -1.0, "llm_catalyst"))
+    buf = io.StringIO()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "spaced.csv"
+        with path.open("w", encoding="utf-8", newline="") as f:
+            fields = list(mixed[0].keys())
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(mixed)
+        before = path.read_bytes()
+        argv = sys.argv[:]
+        sys.argv = ["analyze_predlog.py", str(path)]
+        try:
+            with contextlib_stdout(buf):
+                analyze_predlog.main()
+        finally:
+            sys.argv = argv
+        assert path.read_bytes() == before
+    out = buf.getvalue()
+    assert out.count("【horizon = 1d】") == 1
+    assert "strategy_tag =" not in out

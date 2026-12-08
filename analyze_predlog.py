@@ -61,11 +61,16 @@ def format_t(v):
     return f"{t_v:+.2f}"
 
 
+def strategy_tag_of(row):
+    """集計用の strategy_tag。前後の空白は除く。CSV のセルは書き換えない。"""
+    return (row.get("strategy_tag") or "").strip()
+
+
 def dedupe_rows(rows):
     """同一 (strategy_tag, pred_id) は最初の1行だけ。CSV は書き換えない。
 
-    pred_id が空の行は同一とみなさない。識別子が無い行を1行に潰すと、
-    合成フィクスチャの別観測まで消える。
+    タグは空白を除いたあとで比べる。pred_id が空の行は同一とみなさない。
+    識別子が無い行を1行に潰すと、合成フィクスチャの別観測まで消える。
     """
     seen = set()
     kept = []
@@ -75,7 +80,7 @@ def dedupe_rows(rows):
         if not pid:
             kept.append(r)
             continue
-        key = (r.get("strategy_tag") or "", pid)
+        key = (strategy_tag_of(r), pid)
         if key in seen:
             dropped += 1
             continue
@@ -96,8 +101,14 @@ def _print_cross_section(rows):
     print("   使用列: raw_return_pct（方向で符号を変えない生リターン。flat を含む）")
     spreads = cross_section_spreads(rows)
     if spreads:
+        sd = st.stdev(spreads) if len(spreads) >= 2 else 0.0
+        # sd がちょうど 0 の t=+0.00 は P0 が見ている。0 より大きく 1e-12 未満だけ計算不能。
+        if 0 < sd < TSTAT_SD_MIN:
+            t_text = format_t(spreads)
+        else:
+            t_text = f"{tstat(spreads):+.2f}"
         print(f"   long-short スプレッド（up群 − down群）: 平均 {st.mean(spreads):+.3f}%"
-              f"   t={tstat(spreads):+.2f}  (n={len(spreads)}日)")
+              f"   t={t_text}  (n={len(spreads)}日)")
         print(f"   プラスの日: {sum(1 for x in spreads if x>0)}/{len(spreads)}")
         print(f"   → 同じ日の中の差なので、相場の上下は相殺されている。"
               f"{'○ 銘柄選択に実力あり' if st.mean(spreads) > 0 else '× 実力を確認できず'}")
@@ -258,7 +269,7 @@ def arm_difference(rows, horizon, left="llm_catalyst", right="grok_catalyst"):
     rows, _dropped = dedupe_rows(rows)
 
     def take(tag):
-        return [r for r in rows if (r.get("strategy_tag") or "") == tag and r.get("horizon") == horizon]
+        return [r for r in rows if strategy_tag_of(r) == tag and r.get("horizon") == horizon]
 
     left_rows, right_rows = take(left), take(right)
     left_s, right_s = _daily_session_mean(left_rows), _daily_session_mean(right_rows)
@@ -318,7 +329,7 @@ def main():
     else:
         print("⚠ 重複行を除外: 0 件（同一 strategy_tag と pred_id は最初の1行だけを集計。CSVは書き換えていない）")
 
-    tags = sorted({(r.get("strategy_tag") or "") for r in rows})
+    tags = sorted({strategy_tag_of(r) for r in rows})
     horizons = sorted({r.get("horizon", "") for r in rows if r.get("horizon")})
     multi = len(tags) > 1
     groups = tags or [""]
@@ -326,7 +337,7 @@ def main():
     def subset_for(tag):
         if not multi:
             return rows
-        return [r for r in rows if (r.get("strategy_tag") or "") == tag]
+        return [r for r in rows if strategy_tag_of(r) == tag]
 
     def label(horizon, tag):
         base = f"horizon = {horizon}"

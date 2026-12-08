@@ -69,13 +69,25 @@ function tstatOrNone(a){
   if(!(s>=1e-12)) return null;
   return mean(a)/(s/Math.sqrt(a.length));
 }
-function fmtT(a){const t=tstatOrNone(a);return t==null?'計算不能':t.toFixed(2);}
+function fmtT(a){const t=tstatOrNone(a);return t==null?'（計算不能）':t.toFixed(2);}
+function tagOf(r){return (r&&r.strategy_tag||'').trim();}
+function crossSectionT(spreads){
+  if(!spreads||spreads.length<2) return {text:'（計算不能）', cls:''};
+  const s=sd(spreads);
+  if(s===0){
+    const t=tstat(spreads);
+    return {text:(t>=0?'+':'')+t.toFixed(2), cls:Math.abs(t)>2?'pos':'warnc'};
+  }
+  if(s<1e-12) return {text:'（計算不能）', cls:''};
+  const t=mean(spreads)/(s/Math.sqrt(spreads.length));
+  return {text:(t>=0?'+':'')+t.toFixed(2), cls:Math.abs(t)>2?'pos':'warnc'};
+}
 function dedupeRows(rows){
   const seen=new Set(); const kept=[]; let dropped=0;
   rows.forEach(r=>{
     const pid=String(r.pred_id||'').trim();
     if(!pid){kept.push(r);return;}
-    const key=(r.strategy_tag||'')+'\0'+pid;
+    const key=tagOf(r)+'\0'+pid;
     if(seen.has(key)){dropped++;return;}
     seen.add(key); kept.push(r);
   });
@@ -98,10 +110,10 @@ function parseCSV(t){const rows=[];let i=0,f='',row=[],q=false;
  return rows.filter(r=>r.length>1).map(r=>{const o={};h.forEach((k,j)=>o[k.trim()]=r[j]);return o});}
 
 function armList(){
-  return [...new Set(DATA.map(r=>(r.strategy_tag||'').trim()).filter(Boolean))].sort();
+  return [...new Set(DATA.map(tagOf).filter(Boolean))].sort();
 }
 function render(){
-  const rows=DATA.filter(r=>r.horizon===CUR && (r.strategy_tag||'')===ARM);
+  const rows=DATA.filter(r=>r.horizon===CUR && tagOf(r)===ARM);
   const tr=rows.filter(r=>(r.direction==='up'||r.direction==='down')&&num(r.net_return_pct)!==null);
   let h='';
 
@@ -184,7 +196,8 @@ function render(){
   if(spreads.length){
     h+='<div class="cards">';
     h+=card('long-short スプレッド',pct(mean(spreads)),cls(mean(spreads)),'up群 − down群');
-    h+=card('t値',fmtT(spreads),(()=>{const t=tstatOrNone(spreads);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})());
+    const csT=crossSectionT(spreads);
+    h+=card('t値',csT.text,csT.cls);
     h+=card('プラスの日',`${spreads.filter(x=>x>0).length}/${spreads.length}`);
     h+='</div>';
     h+=`<div class="alert ${mean(spreads)>0?'a-ok':'a-warn'}">同じ日の中の差なので相場の上下は相殺済み。${mean(spreads)>0?'○ 銘柄選択に実力の兆候':'× 実力を確認できず'}</div>`;
@@ -231,7 +244,7 @@ function render(){
 
 function mapSessionMean(arm, horizon){
   const bys={};
-  DATA.filter(r=>(r.strategy_tag||'')===arm && r.horizon===horizon).forEach(r=>{
+  DATA.filter(r=>tagOf(r)===arm && r.horizon===horizon).forEach(r=>{
     if(r.direction!=='up' && r.direction!=='down') return;
     const v=num(r.net_return_pct); if(v===null) return;
     (bys[r.session_date]=bys[r.session_date]||[]).push(v);
@@ -242,7 +255,7 @@ function mapSessionMean(arm, horizon){
 }
 function mapSpread(arm, horizon){
   const byd={};
-  DATA.filter(r=>(r.strategy_tag||'')===arm && r.horizon===horizon).forEach(r=>{
+  DATA.filter(r=>tagOf(r)===arm && r.horizon===horizon).forEach(r=>{
     if((r.lean!=='up' && r.lean!=='down') || num(r.score)===null || num(r.raw_return_pct)===null) return;
     (byd[r.session_date]=byd[r.session_date]||[]).push(r);
   });
@@ -262,9 +275,9 @@ function armDiffLine(horizon, role){
   const sess=paired(mapSessionMean('llm_catalyst', horizon), mapSessionMean('grok_catalyst', horizon));
   const cs=paired(mapSpread('llm_catalyst', horizon), mapSpread('grok_catalyst', horizon));
   const fmt=vals=>{
-    if(!vals.length) return 'n/a (n=0日)';
+    if(!vals.length) return '平均 n/a  t=（計算不能）  (n=0日)';
     const t=tstatOrNone(vals);
-    const tText=t==null?'計算不能':t.toFixed(2);
+    const tText=t==null?'（計算不能）':t.toFixed(2);
     return `${pct(mean(vals))}　t=${tText}　(n=${vals.length}日)`;
   };
   return `<div class="sub">[${role}] horizon=${horizon}　セッション平均の差 ${fmt(sess)}　クロスセクション差 ${fmt(cs)}</div>`;
