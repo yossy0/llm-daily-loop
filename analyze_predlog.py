@@ -8,7 +8,7 @@ analyze_predlog.py — 予測ログの厳密分析（horizon別・クラスタ�
   1. トレード単位     … 見かけの成績。同日内の相関を無視するので過大評価になりがち
   2. セッション単位   … 同日の相関を補正。★これが「本当の」サンプル数
   3. ベータ分離       … AlwaysUp(常に買い)と比較。「上げ相場に乗っただけ」を除外
-  4. クロスセクション … 同じ日の lean=up 群 vs lean=down 群の差。★市場ベータが設計上ゼロ
+  4. クロスセクション … 同じ日の lean=up 群 vs lean=down 群の raw_return_pct の差。★市場ベータが設計上ゼロ
 
 horizon列（1d / 3d）があれば自動で分けて比較する。
 """
@@ -38,11 +38,31 @@ def tstat(v):
     return st.mean(v) / (sd / math.sqrt(len(v))) if sd else 0.0
 
 
+def _print_cross_section(rows):
+    print(f"\n■ 4. ★クロスセクション検定（市場ベータを設計上ゼロにする）")
+    print("   使用列: raw_return_pct（方向で符号を変えない生リターン。flat を含む）")
+    spreads = cross_section_spreads(rows)
+    if spreads:
+        print(f"   long-short スプレッド（up群 − down群）: 平均 {st.mean(spreads):+.3f}%"
+              f"   t={tstat(spreads):+.2f}  (n={len(spreads)}日)")
+        print(f"   プラスの日: {sum(1 for x in spreads if x>0)}/{len(spreads)}")
+        print(f"   → 同じ日の中の差なので、相場の上下は相殺されている。"
+              f"{'○ 銘柄選択に実力あり' if st.mean(spreads) > 0 else '× 実力を確認できず'}")
+    else:
+        print("   ⚠ raw_return_pct が揃い、かつ up/down 両方の lean がある日が無く、検定不能")
+    return spreads
+
+
 def analyze(rows, label):
     tr = [r for r in rows if r.get('direction') in ('up', 'down')
           and num(r.get('net_return_pct')) is not None]
     if not tr:
+        # トレード集計は従来どおり出さない（コストモデルも判定基準も変えない）。
+        # 3d は途中から direction=flat のみで net_return_pct が空なので、
+        # ここで戻るとクロスセクションが一度も計算されない。
         print(f"\n【{label}】 採点済みトレードなし（3d はまだ満期前かもしれません）")
+        print("   ⚠ 独立セッションが 0 日しかない。判定には30日以上必要。")
+        _print_cross_section(rows)
         return
 
     net = [num(r['net_return_pct']) for r in tr]
@@ -87,29 +107,8 @@ def analyze(rows, label):
         print(f"   down予測: {sum(dh)}/{len(dn)} 的中 ({sum(dh)/len(dn):.0%})  "
               f"net {st.mean(dnet):+.3f}%   ← AlwaysUpでは原理的に取れない部分")
 
-    # 4) クロスセクション（市場中立）— lean 列が必要
-    leaned = [r for r in rows if r.get('lean') in ('up', 'down')
-              and num(r.get('return_pct')) is not None]
-    if leaned:
-        print(f"\n■ 4. ★クロスセクション検定（市場ベータを設計上ゼロにする）")
-        spreads = []
-        for day, grp in sorted(_group(leaned, 'session_date').items()):
-            ups = [num(r['return_pct']) for r in grp if r['lean'] == 'up']
-            dns = [num(r['return_pct']) for r in grp if r['lean'] == 'down']
-            if ups and dns:
-                spreads.append(st.mean(ups) - st.mean(dns))
-        if spreads:
-            print(f"   long-short スプレッド（up群 − down群）: 平均 {st.mean(spreads):+.3f}%"
-                  f"   t={tstat(spreads):+.2f}  (n={len(spreads)}日)")
-            print(f"   プラスの日: {sum(1 for x in spreads if x>0)}/{len(spreads)}")
-            print(f"   → 同じ日の中の差なので、相場の上下は相殺されている。"
-                  f"{'○ 銘柄選択に実力あり' if st.mean(spreads) > 0 else '× 実力を確認できず'}")
-        else:
-            print("   ⚠ up/down 両方の lean がある日が無く、検定不能")
-    else:
-        print(f"\n■ 4. クロスセクション検定: `lean` 列が未実装のためスキップ")
-        print("      → LOOP_SPEC_v2 の通り全銘柄に lean を付ければ、"
-              "市場ベータを構造的に排除した最強の検定が可能になります。")
+    # 4) クロスセクション（市場中立）— 符号を変えない raw_return_pct
+    _print_cross_section(rows)
 
 
 def _group(rows, key):
@@ -117,6 +116,30 @@ def _group(rows, key):
     for r in rows:
         d[r[key]].append(r)
     return d
+
+
+def cross_section_spreads(rows):
+    """同日の lean=up 群と lean=down 群の raw_return_pct 平均の差。
+
+    raw_return_pct は方向で符号を変えない生リターン。direction が flat の行も含む。
+    lean・score・raw_return_pct のいずれかが無い行は除外する。
+    """
+    usable = []
+    for r in rows:
+        if r.get("lean") not in ("up", "down"):
+            continue
+        if num(r.get("score")) is None:
+            continue
+        if num(r.get("raw_return_pct")) is None:
+            continue
+        usable.append(r)
+    spreads = []
+    for _, grp in sorted(_group(usable, "session_date").items()):
+        ups = [num(r["raw_return_pct"]) for r in grp if r["lean"] == "up"]
+        dns = [num(r["raw_return_pct"]) for r in grp if r["lean"] == "down"]
+        if ups and dns:
+            spreads.append(st.mean(ups) - st.mean(dns))
+    return spreads
 
 
 def main():

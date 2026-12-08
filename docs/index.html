@@ -91,7 +91,9 @@ function render(){
   h+='<h2>予測の健全性（毎日まず見る）</h2><div class="cards">';
   h+=card('lean 内訳', `${nUp} / ${nDn}`, (nDn===0&&nUp>0)?'neg':'', 'up / down');
   h+=card('賭けた数(directional)', dirs, '', `見送り flat ${flats}`);
-  h+=card('採点済み', tr.length, '', `horizon=${CUR}`);
+  const nRaw=rows.filter(r=>num(r.raw_return_pct)!==null&&num(r.score)!==null&&(r.lean==='up'||r.lean==='down')).length;
+  h+=card('採点済み', tr.length, '', `horizon=${CUR} の賭け`);
+  h+=card('raw_return_pct', nRaw, '', '生リターン（flat含む）');
   h+='</div>';
   if(leans.length&&nDn===0){
     h+=`<div class="alert a-bad"><b>lean が全て up に偏っています。</b> down群が存在しないため<b>クロスセクション検定が成立しません</b>。プロンプトに「52銘柄の中で相対的に弱い銘柄には down を付ける」旨を追加してください。</div>`;
@@ -103,11 +105,12 @@ function render(){
   }
 
   if(!tr.length){
-    h+=`<div class="alert a-info">horizon=${CUR} の採点済みトレードはまだありません。${CUR==='3d'?'3日足は満期まで3営業日かかります。':''}</div>`;
-    document.getElementById('app').innerHTML=h;return;
+    h+=`<div class="alert a-info">horizon=${CUR} の採点済みトレードはまだありません。${CUR==='3d'?'3日足は満期まで3営業日かかります。':''} クロスセクションは下の raw_return_pct で計算します。</div>`;
   }
 
-  // 4階層
+  // 4階層。1〜3は賭けた行、4は全行の生リターン
+  h+='<h2>成績（4階層 — 下ほど厳しい＝信頼できる）</h2>';
+  if(tr.length){
   const net=tr.map(r=>num(r.net_return_pct));
   const ret=tr.map(r=>num(r.return_pct));
   const hit=tr.map(r=>String(r.hit).toUpperCase()==='TRUE');
@@ -117,7 +120,6 @@ function render(){
   const au=raw.map(costNet);
   const edge=mean(net)-mean(au);
 
-  h+='<h2>成績（4階層 — 下ほど厳しい＝信頼できる）</h2>';
   h+='<h3>1. トレード単位 ※過大評価されがち</h3><div class="cards">';
   h+=card('方向的中率',(hit.filter(Boolean).length/tr.length*100).toFixed(1)+'%','','baseline 50.4%');
   h+=card('コスト後プラス率',(net.filter(x=>x>0).length/net.length*100).toFixed(1)+'%');
@@ -141,15 +143,17 @@ function render(){
   if(dn.length){const dh=dn.filter(r=>String(r.hit).toUpperCase()==='TRUE').length;
     h+=card('down予測',`${dh}/${dn.length}`,'','AlwaysUpでは取れない');}
   h+='</div>';
+  }
 
-  // 4. クロスセクション
+  // 4. クロスセクション（賭けの return_pct ではなく、符号を変えない生リターン）
   h+='<h3>4. ★クロスセクション — 市場ベータが設計上ゼロ</h3>';
-  const byd={}; DATA.filter(r=>r.horizon===CUR&&(r.lean==='up'||r.lean==='down')&&num(r.return_pct)!==null)
+  h+='<div class="sub">raw_return_pct（方向で符号を変えない生リターン。flat を含む。lean または score が無い行は除外）</div>';
+  const byd={}; DATA.filter(r=>r.horizon===CUR&&(r.lean==='up'||r.lean==='down')&&num(r.score)!==null&&num(r.raw_return_pct)!==null)
     .forEach(r=>{(byd[r.session_date]=byd[r.session_date]||[]).push(r)});
   const spreads=[];
   Object.keys(byd).sort().forEach(d=>{
-    const u=byd[d].filter(r=>r.lean==='up').map(r=>num(r.return_pct));
-    const v=byd[d].filter(r=>r.lean==='down').map(r=>num(r.return_pct));
+    const u=byd[d].filter(r=>r.lean==='up').map(r=>num(r.raw_return_pct));
+    const v=byd[d].filter(r=>r.lean==='down').map(r=>num(r.raw_return_pct));
     if(u.length&&v.length) spreads.push(mean(u)-mean(v));
   });
   if(spreads.length){
@@ -163,26 +167,33 @@ function render(){
     h+='<div class="alert a-info">up/down 両方の lean がある日がまだ無く、検定不能です。</div>';
   }
 
-  // エクイティ + 銘柄別
-  h+='<h2>近似エクイティ曲線（conf連動サイズ・逐次複利）</h2><div class="chartbox"><canvas id="eq"></canvas></div>';
-  const byt={}; tr.forEach(r=>{(byt[r.ticker]=byt[r.ticker]||[]).push(num(r.net_return_pct))});
-  const tk=Object.entries(byt).map(([k,v])=>({t:k,n:v.length,m:mean(v),s:v.reduce((a,b)=>a+b,0)})).sort((a,b)=>b.s-a.s);
-  h+='<h2>銘柄別</h2><table><thead><tr><th>ticker</th><th>n</th><th>net平均</th><th>net合計</th></tr></thead><tbody>';
-  tk.forEach(x=>{h+=`<tr><td>${x.t}</td><td>${x.n}</td><td class="${cls(x.m)}">${pct(x.m)}</td><td class="${cls(x.s)}">${pct(x.s)}</td></tr>`});
-  h+='</tbody></table>';
+  // エクイティ + 銘柄別（賭けた行だけ。クロスセクションとは別）
+  if(tr.length){
+    h+='<h2>近似エクイティ曲線（conf連動サイズ・逐次複利）</h2><div class="chartbox"><canvas id="eq"></canvas></div>';
+    const byt={}; tr.forEach(r=>{(byt[r.ticker]=byt[r.ticker]||[]).push(num(r.net_return_pct))});
+    const tk=Object.entries(byt).map(([k,v])=>({t:k,n:v.length,m:mean(v),s:v.reduce((a,b)=>a+b,0)})).sort((a,b)=>b.s-a.s);
+    h+='<h2>銘柄別</h2><table><thead><tr><th>ticker</th><th>n</th><th>net平均</th><th>net合計</th></tr></thead><tbody>';
+    tk.forEach(x=>{h+=`<tr><td>${x.t}</td><td>${x.n}</td><td class="${cls(x.m)}">${pct(x.m)}</td><td class="${cls(x.s)}">${pct(x.s)}</td></tr>`});
+    h+='</tbody></table>';
+  }
 
   document.getElementById('app').innerHTML=h;
 
-  const srt=tr.slice().sort((a,b)=>(a.session_date+a.pred_id).localeCompare(b.session_date+b.pred_id));
-  let bal=1e6; const curve=srt.map(r=>{const cf=CONF[parseInt(num(r.confidence))]||0.04;
-    bal*=(1+cf*num(r.net_return_pct)/100); return {x:r.session_date,y:bal}});
-  const cx=document.getElementById('eq');
-  if(cx){ if(chart)chart.destroy();
-    chart=new Chart(cx,{type:'line',data:{labels:curve.map(p=>p.x),datasets:[{data:curve.map(p=>p.y),
-      borderColor:'#3b6cf6',backgroundColor:'rgba(59,108,246,.08)',fill:true,pointRadius:0,tension:.15,borderWidth:2}]},
-      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
-        scales:{x:{ticks:{maxTicksLimit:8,color:'#8a94a2'},grid:{display:false}},
-                y:{ticks:{color:'#8a94a2',callback:v=>(v/1e6).toFixed(3)+'M'},grid:{color:'#eef1f5'}}}}});
+  if(tr.length){
+    const srt=tr.slice().sort((a,b)=>(a.session_date+a.pred_id).localeCompare(b.session_date+b.pred_id));
+    let bal=1e6; const curve=srt.map(r=>{const cf=CONF[parseInt(num(r.confidence))]||0.04;
+      bal*=(1+cf*num(r.net_return_pct)/100); return {x:r.session_date,y:bal}});
+    const cx=document.getElementById('eq');
+    if(cx){ if(chart)chart.destroy();
+      chart=new Chart(cx,{type:'line',data:{labels:curve.map(p=>p.x),datasets:[{data:curve.map(p=>p.y),
+        borderColor:'#3b6cf6',backgroundColor:'rgba(59,108,246,.08)',fill:true,pointRadius:0,tension:.15,borderWidth:2}]},
+        options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
+          scales:{x:{ticks:{maxTicksLimit:8,color:'#8a94a2'},grid:{display:false}},
+                  y:{ticks:{color:'#8a94a2',callback:v=>(v/1e6).toFixed(3)+'M'},grid:{color:'#eef1f5'}}}}});
+    }
+  } else if(chart){
+    chart.destroy();
+    chart=null;
   }
 }
 
@@ -198,7 +209,7 @@ fetch('./predictions_log.csv?_='+Date.now()).then(r=>r.text()).then(t=>{
   document.getElementById('src').innerHTML=
     `データ元: predictions_log.csv ・ ${DATA.length} 行 ・ セッション ${sess.length} 日 ・ 更新 ${new Date().toLocaleString('ja-JP')}`;
   tabs();
-  if(!DATA.length){document.getElementById('app').innerHTML='<div class="alert a-info">まだ予測データがありません。平日 21:30 JST（米国の寄り付き前）に自動生成されます。</div>';return}
+  if(!DATA.length){document.getElementById('app').innerHTML='<div class="alert a-info">まだ予測データがありません。平日 05:05 UTC（14:05 JST、米国の寄り付き前。実行は遅れることがあります）に自動生成されます。</div>';return}
   render();
 }).catch(e=>{document.getElementById('app').innerHTML='<div class="alert a-bad">読み込みエラー: '+e.message+'</div>'});
 </script>

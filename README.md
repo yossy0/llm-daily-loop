@@ -28,7 +28,9 @@
 4. **Settings → Pages** → Branch `main` / フォルダ `/docs`
 5. Actions → `llm-daily-loop` → **Run workflow** で手動テスト
 
-以降、**平日 12:30 UTC（米国の寄り付き前）に自動実行**。
+以降、**平日 05:05 UTC（米国の寄り付き前）に自動実行**。GitHub Actions の開始は遅れることがある。遅れが寄り付き（09:30 ET）を超えた回は、スクリプトの三重ガードが新規予測を作らない。
+
+workflow が `disabled_inactivity` のときは、Actions の `llm-daily-loop` を **Enable workflow** するまで schedule は走らない。予測には有効な Secret `ANTHROPIC_API_KEY` が必要（値はコードに書かない）。
 
 ## API費用（実測ベースの試算）
 
@@ -73,7 +75,7 @@ python analyze_predlog.py docs/predictions_log.csv
 1. トレード単位（過大評価されがち）
 2. **セッション単位**（同日の相関を補正した"本当の"標本）
 3. **ベータ分離**（AlwaysUp比。「上げ相場に乗っただけ」を除外）
-4. **クロスセクション**（同日の lean=up群 − down群。市場ベータが設計上ゼロ）
+4. **クロスセクション**（同日の lean=up群 − down群を `raw_return_pct` で計算。市場ベータが設計上ゼロ。flat も含む）
 
 ## 判定の一線（守ること）
 
