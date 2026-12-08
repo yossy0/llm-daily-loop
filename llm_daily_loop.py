@@ -65,7 +65,10 @@ GROK_PRICE_INPUT_PER_M = 2.00
 GROK_PRICE_OUTPUT_PER_M = 6.00
 GROK_PRICE_INPUT_LONG_PER_M = 4.00
 GROK_PRICE_OUTPUT_LONG_PER_M = 12.00
-# max_output_tokens は送らない（推論トークンが上限に入るかは未確認）。見込み専用。
+# Responses API の max_output_tokens（移行ガイドが Chat Completions の max_tokens に対応させる）。
+# Claude の max_tokens=8000 にそろえる。推論トークンがこの上限に含まれるかは未確認。
+# 見込みは、含まれるか不明なため出力 16000 トークンで多めに見る。
+GROK_MAX_OUTPUT_TOKENS = 8000
 GROK_EST_OUTPUT_TOKENS = 16_000
 
 RUNS = os.path.join(HERE, "docs", "arm_runs.csv")
@@ -75,6 +78,7 @@ RUN_COLS = [
     "model_requested", "model_returned", "prompt_sha256",
     "started_at_utc", "finished_at_utc", "tools_specified",
     "x_search_calls", "web_search_calls", "citation_count",
+    "grok_called_at_utc",
 ]
 
 # 新規行の direction は、前後空白と大文字小文字だけを揃える。
@@ -339,13 +343,17 @@ def grok_pred_id(session, ticker, horizon):
 
 def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_of,
                     strategy_tag, model_note, pred_id_for):
-    """正規化済みの予測を 1d / 3d の2行にする。既存の identity があれば足さない。"""
-    n_new = 0
+    """正規化済みの予測を 1d / 3d の2行にする。既存の identity があれば足さない。
+
+    要素をすべて見てから行を作る。1件でもオブジェクトでなければ1行も足さない。
+    """
     if not isinstance(preds, list):
         raise TypeError(f"予測JSONが配列ではない: {type(preds).__name__}")
     for p in preds:
         if not isinstance(p, dict):
             raise TypeError("予測JSONの要素がオブジェクトではない")
+    n_new = 0
+    for p in preds:
         t = p.get("ticker")
         if t not in ctx:
             continue
@@ -381,6 +389,7 @@ def grok_request_body(user_prompt):
     """Responses API。tools / search_parameters / x_search / web_search は置かない。"""
     return {
         "model": GROK_MODEL,
+        "max_output_tokens": GROK_MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": GROK_REASONING_EFFORT},
         "input": [
             {"role": "system", "content": SYSTEM},
@@ -422,16 +431,32 @@ def grok_output_text(body):
     return "\n".join(texts)
 
 
-def _scrub_secrets(text):
-    for name in ("ANTHROPIC_API_KEY", "XAI_API_KEY"):
-        secret = os.environ.get(name) or ""
-        if secret and secret in text:
-            text = text.replace(secret, "[redacted]")
-    return text
+def xai_api_key():
+    """環境変数を1回だけ strip した値。判定と Authorization の両方にこれを使う。"""
+    return (os.environ.get("XAI_API_KEY") or "").strip()
+
+
+class XaiHTTPStatus(Exception):
+    """HTTP ステータスだけを持つ。応答本文は持たない。"""
+
+    def __init__(self, status):
+        self.status = int(status)
+        super().__init__(f"HTTP {self.status}")
+
+
+def public_failure(exc):
+    """ログと実行記録に書いてよい失敗の表示。型名と HTTP ステータスだけ。"""
+    if isinstance(exc, XaiHTTPStatus):
+        return f"HTTPError HTTP {exc.status}"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError HTTP {exc.code}"
+    if isinstance(exc, TimeoutError):
+        return "TimeoutError"
+    return type(exc).__name__
 
 
 def default_xai_transport(body, timeout):
-    key = os.environ.get("XAI_API_KEY") or ""
+    key = xai_api_key()
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         XAI_RESPONSES_URL,
@@ -446,8 +471,7 @@ def default_xai_transport(body, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"xAI HTTP {e.code}: {_scrub_secrets(detail)}") from None
+        raise XaiHTTPStatus(e.code) from None
     return json.loads(raw)
 
 
@@ -496,11 +520,22 @@ def _iso_utc(moment):
     return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class CostLedgerError(Exception):
+    """費用台帳を信用できない。上限超過として Grok を止める。"""
+
+
+_RUN_FIELDS_REQUIRED = ("cost_in_usd_ticks", "estimated_cost_usd", "estimate_counts", "started_at_utc")
+
+
 def read_runs(path):
     if not path or not os.path.exists(path):
         return []
     with open(path, newline="", encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        names = [n.strip() for n in (reader.fieldnames or []) if n and n.strip()]
+        if not names or any(req not in names for req in _RUN_FIELDS_REQUIRED):
+            raise CostLedgerError("header")
+        return list(reader)
 
 
 def append_runs(new_rows, path):
@@ -516,25 +551,49 @@ def append_runs(new_rows, path):
             w.writerow({c: r.get(c, "") for c in RUN_COLS})
 
 
+def _nonneg_int_token(raw):
+    """空は未記録。整数でない、または負なら台帳を信用しない。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("+"):
+        text = text[1:]
+    if not text.isdigit():
+        raise CostLedgerError("not-integer")
+    return int(text)
+
+
 def month_spent_usd(run_rows, month):
-    """当月累計。ticks がある行は実請求。ticks が無く estimate_counts=yes の行は見込みを足す。"""
+    """当月累計。ticks がある行は実請求。ticks が無く estimate_counts=yes の行は見込みを足す。
+
+    読めない値・整数でない ticks・負の値は CostLedgerError。
+    """
     total = 0.0
     for r in run_rows:
+        if not isinstance(r, dict):
+            raise CostLedgerError("row")
+        ticks = _nonneg_int_token(r.get("cost_in_usd_ticks"))
+        est_flag = (r.get("estimate_counts") or "").strip()
+        est_raw = (r.get("estimated_cost_usd") or "").strip()
+        if est_flag == "yes" and ticks is None:
+            try:
+                est = float(est_raw) if est_raw else 0.0
+            except ValueError:
+                raise CostLedgerError("estimate") from None
+            if est < 0 or est != est or est == float("inf"):
+                raise CostLedgerError("estimate")
+        elif est_raw and ticks is None and est_flag not in ("", "no", "yes"):
+            raise CostLedgerError("estimate")
         started = r.get("started_at_utc") or ""
         if not started.startswith(month):
+            # 当月以外でも、書いてある ticks が壊れていれば台帳全体を信用しない。
+            if ticks is None and (r.get("cost_in_usd_ticks") or "").strip():
+                raise CostLedgerError("ticks")
             continue
-        ticks = (r.get("cost_in_usd_ticks") or "").strip()
-        if ticks:
-            try:
-                total += int(ticks) / TICKS_PER_USD
-            except ValueError:
-                continue
-        elif (r.get("estimate_counts") or "") == "yes":
-            est = (r.get("estimated_cost_usd") or "").strip()
-            try:
-                total += float(est) if est else 0.0
-            except ValueError:
-                continue
+        if ticks is not None:
+            total += ticks / TICKS_PER_USD
+        elif est_flag == "yes" and est_raw:
+            total += float(est_raw)
     return total
 
 
@@ -974,7 +1033,7 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
         return 0
 
     prompt_hash = prompt_sha256(user_prompt)
-    key = (os.environ.get("XAI_API_KEY") or "").strip()
+    key = xai_api_key()
     if not key:
         add("skipped", "鍵なし", prompt_sha256=prompt_hash, model_requested=GROK_MODEL)
         return 0
@@ -982,12 +1041,22 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
     estimate = estimate_grok_cost_usd(user_prompt)
     estimate_s = f"{estimate:.6f}"
     month = recorded[:7]
-    spent = month_spent_usd(read_runs(runs_path), month)
-    if spent + estimate > GROK_MONTHLY_CAP_USD:
+    try:
+        spent = month_spent_usd(read_runs(runs_path), month)
+        ledger_bad = False
+    except CostLedgerError:
+        spent = None
+        ledger_bad = True
+    if ledger_bad or spent + estimate > GROK_MONTHLY_CAP_USD:
+        cap_reason = (
+            "費用記録が読めないため上限超過とみなして Grok を止める"
+            if ledger_bad else
+            f"当月累計 {spent:.4f} USD + 今回見込み {estimate:.4f} USD が "
+            f"{GROK_MONTHLY_CAP_USD:.0f} USD を超える"
+        )
         add(
             "skipped",
-            f"当月累計 {spent:.4f} USD + 今回見込み {estimate:.4f} USD が "
-            f"{GROK_MONTHLY_CAP_USD:.0f} USD を超える",
+            cap_reason,
             estimated_cost_usd=estimate_s, estimate_counts="no",
             prompt_sha256=prompt_hash, model_requested=GROK_MODEL,
         )
@@ -1018,12 +1087,13 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
         if isinstance(e, TimeoutError):
             reason = "時間切れ"
         else:
-            reason = _scrub_secrets(f"{type(e).__name__}: {e}")
+            reason = public_failure(e)
         add(
             "error", reason,
             estimated_cost_usd=estimate_s, estimate_counts="yes",
             prompt_sha256=prompt_hash, model_requested=GROK_MODEL,
             started_at_utc=started, finished_at_utc=finished,
+            grok_called_at_utc=started,
         )
         return 0
 
@@ -1055,20 +1125,27 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
                 pred_id_for=grok_pred_id,
             )
         except Exception as e:
-            row_err = _scrub_secrets(f"{type(e).__name__}: {e}")
+            row_err = public_failure(e)
     n_new = len(rows) - before
     reason = parse_err or row_err or ""
     returned = ""
     if isinstance(resp, dict) and isinstance(resp.get("model"), str):
         returned = resp["model"]
+    if reason:
+        grok_status = "error"
+    elif n_new == 0:
+        grok_status = "no_rows"
+    else:
+        grok_status = "ok"
     add(
-        "error" if reason else "ok", reason,
+        grok_status, reason,
         cost_in_usd_ticks="" if ticks is None else str(ticks),
         estimated_cost_usd=estimate_s,
         estimate_counts="yes" if ticks is None else "no",
         model_requested=GROK_MODEL, model_returned=returned,
         prompt_sha256=prompt_hash,
         started_at_utc=started, finished_at_utc=finished,
+        grok_called_at_utc=started,
         x_search_calls=_detail_count(usage, "x_search_calls"),
         web_search_calls=_detail_count(usage, "web_search_calls"),
         citation_count=_citation_count(resp),
@@ -1165,7 +1242,7 @@ def main(now=None, clock=None, anthropic_client=None, xai_transport=None,
                 pred_id_for=claude_pred_id,
             )
             run_rows.append(blank_run(
-                session, CLAUDE_STRATEGY, "ok", "",
+                session, CLAUDE_STRATEGY, "ok" if n_new else "no_rows", "",
                 recorded_at_utc=recorded, model_requested=MODEL,
                 model_returned=captured.get("model") or "",
                 prompt_sha256=prompt_sha256(user_prompt),
@@ -1174,7 +1251,7 @@ def main(now=None, clock=None, anthropic_client=None, xai_transport=None,
         except Exception as e:
             predict_error = e
             finished = _iso_utc(clock())
-            message = _scrub_secrets(f"{type(e).__name__}: {e}")
+            message = public_failure(e)
             print(f"[llm_loop] 予測に失敗したため新規行は作りません: {message}")
             run_rows.append(blank_run(
                 session, CLAUDE_STRATEGY, "error", message,
@@ -1195,7 +1272,7 @@ def main(now=None, clock=None, anthropic_client=None, xai_transport=None,
                 xai_transport=xai_transport, run_rows=run_rows, runs_path=runs_path,
             )
         except Exception as e:
-            message = _scrub_secrets(f"{type(e).__name__}: {e}")
+            message = public_failure(e)
             print(f"[llm_loop] Grokアーム: error {message}")
             run_rows.append(blank_run(
                 session, GROK_STRATEGY, "error", message, recorded_at_utc=_iso_utc(clock()),

@@ -163,7 +163,11 @@ class ArmRunTest(unittest.TestCase):
                 )
             except SystemExit as e:
                 code = e.code
-        return code, buf.getvalue(), m.read_log(self.log), m.read_runs(self.runs)
+        try:
+            runs = m.read_runs(self.runs)
+        except m.CostLedgerError:
+            runs = []
+        return code, buf.getvalue(), m.read_log(self.log), runs
 
     def test_prompt_text_is_shared_and_tools_are_absent(self):
         ctx = m.build_context([], {})
@@ -182,6 +186,7 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(grok["input"][0]["content"], m.SYSTEM)
         self.assertEqual(grok["input"][1]["content"], user)
         self.assertEqual(grok["model"], "grok-4.7")
+        self.assertEqual(grok["max_output_tokens"], 8000)
         self.assertEqual(grok["reasoning"], {"effort": "medium"})
         self.assertNotIn("tools", grok)
         self.assertNotIn("search_parameters", grok)
@@ -206,6 +211,7 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(len(grok), 1)
         self.assertEqual(grok[0]["status"], "skipped")
         self.assertEqual(grok[0]["reason"], "鍵なし")
+        self.assertEqual(grok[0]["grok_called_at_utc"], "")
         self.assertIn("鍵なし", out)
         claude = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
         self.assertEqual(claude["prompt_sha256"], grok[0]["prompt_sha256"])
@@ -255,6 +261,8 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(g["notes"], "model=grok-4.7")
         grok_run = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
         self.assertEqual(grok_run["status"], "ok")
+        self.assertTrue(grok_run["grok_called_at_utc"])
+        self.assertEqual(grok_run["grok_called_at_utc"], grok_run["started_at_utc"])
         self.assertEqual(grok_run["cost_in_usd_ticks"], "158500")
         self.assertEqual(grok_run["model_returned"], "grok-4.7-returned")
         claude_run = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
@@ -370,7 +378,7 @@ class ArmRunTest(unittest.TestCase):
         self.assertNotIn("unit-test-key", out)
         self.assertNotIn("unit-test-key", json.dumps(runs))
         grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
-        self.assertIn("[redacted]", grok["reason"])
+        self.assertEqual(grok["reason"], "RuntimeError")
 
     def test_bad_json_creates_no_grok_rows(self):
         os.environ["XAI_API_KEY"] = "unit-test-key"
@@ -465,6 +473,83 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(kept[0]["raw_return_pct"], "+1.00")
         self.assertEqual(kept[0]["score"], "0.80")
         self.assertEqual(kept[0]["strategy_tag"], "llm_catalyst")
+
+    def test_newline_in_key_is_not_logged(self):
+        secret = "xai-DUMMYKEY123"
+        os.environ["XAI_API_KEY"] = "  " + secret + "\n"
+        old_url, old_timeout = m.XAI_RESPONSES_URL, m.GROK_HTTP_TIMEOUT_SEC
+        m.XAI_RESPONSES_URL = "http://127.0.0.1:9/v1/responses"
+        m.GROK_HTTP_TIMEOUT_SEC = 2
+        try:
+            code, out, rows, runs = self.drive(_Client([self.pred()]))
+        finally:
+            m.XAI_RESPONSES_URL = old_url
+            m.GROK_HTTP_TIMEOUT_SEC = old_timeout
+        self.assertIsNone(code)
+        self.assertEqual([r["strategy_tag"] for r in rows], ["llm_catalyst", "llm_catalyst"])
+        blob = out + json.dumps(runs, ensure_ascii=False)
+        self.assertNotIn(secret, blob)
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        self.assertEqual(grok["status"], "error")
+        self.assertNotIn(":", grok["reason"])
+        self.assertTrue(grok["grok_called_at_utc"])
+
+    def test_invalid_prediction_element_writes_no_grok_rows(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        payload = [self.pred(), "junk", self.pred()]
+
+        def transport(_body):
+            return {
+                "model": "grok-4.7",
+                "output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": json.dumps(payload)},
+                ]}],
+                "usage": {"cost_in_usd_ticks": 3},
+            }
+
+        code, _out, rows, runs = self.drive(_Client([self.pred()]), transport)
+        self.assertIsNone(code)
+        self.assertEqual([r["strategy_tag"] for r in rows], ["llm_catalyst", "llm_catalyst"])
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        self.assertEqual(grok["status"], "error")
+        self.assertEqual(grok["reason"], "TypeError")
+
+    def test_unreadable_ledger_stops_only_grok(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        with open(self.runs, "w", encoding="utf-8") as f:
+            f.write("started_at_utc,cost_in_usd_ticks\n2026-12-01T00:00:00Z,1.9e11\n")
+
+        def transport(_body):
+            raise AssertionError("費用台帳が壊れているのに Grok を呼んだ")
+
+        code, out, rows, _runs = self.drive(_Client([self.pred()]), transport)
+        self.assertIsNone(code)
+        self.assertEqual(len(rows), 2)
+        raw = open(self.runs, encoding="utf-8").read()
+        self.assertIn("費用記録が読めない", raw)
+        self.assertIn("費用記録が読めない", out)
+
+        m.append_runs([{
+            "started_at_utc": "2026-12-02T00:00:00Z",
+            "cost_in_usd_ticks": "-5",
+        }], self.runs + ".neg")
+        # 負の ticks は別ファイルで month_spent が拒否する。
+        with self.assertRaises(m.CostLedgerError):
+            m.month_spent_usd(m.read_runs(self.runs + ".neg"), "2026-12")
+
+    def test_truncated_json_is_no_rows_and_exit_stays_zero(self):
+        class _Trunc(_Client):
+            def create(self, **kwargs):
+                self.calls += 1
+                self.kwargs = kwargs
+                content = type("C", (), {"text": "[{\"ticker\":"})()
+                return type("M", (), {"content": [content], "model": "claude-sonnet-4-6"})()
+
+        code, _out, rows, runs = self.drive(_Trunc([]))
+        self.assertIsNone(code)
+        self.assertEqual(rows, [])
+        claude = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
+        self.assertEqual(claude["status"], "no_rows")
 
 
 if __name__ == "__main__":
