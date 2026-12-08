@@ -1,0 +1,1 @@
+recorded_at_utc,session_date,strategy_tag,status,reason,cost_in_usd_ticks,estimated_cost_usd,estimate_counts,model_requested,model_returned,prompt_sha256,started_at_utc,finished_at_utc,tools_specified,x_search_calls,web_search_calls,citation_count,grok_called_at_utc,grok_truncated,grok_incomplete_reason
