@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import unittest
 
-from llm_daily_loop import ET, prediction_allowed
+from llm_daily_loop import ET, is_nyse_session, prediction_allowed, prediction_block_reason
 
 
 class _Bars:
@@ -57,6 +57,35 @@ class PredictionAllowedTest(unittest.TestCase):
         self.assertTrue(before_open)
         self.assertTrue(already)
         self.assertFalse(allowed)
+
+    def test_new_year_saturday_does_not_close_prior_friday(self):
+        """2028-01-01 は土曜。振替は無く、2027-12-31 と 2032-12-31 は立会日。"""
+        for day in (dt.date(2027, 12, 31), dt.date(2032, 12, 31),
+                    dt.date(2026, 11, 27), dt.date(2026, 12, 24)):
+            self.assertTrue(is_nyse_session(day), day)
+            et = _et(day.year, day.month, day.day, 8, 0)
+            allowed, weekday, before_open, already = prediction_allowed(
+                et, day.isoformat(), {},
+            )
+            self.assertTrue(weekday, day)
+            self.assertTrue(before_open, day)
+            self.assertFalse(already, day)
+            self.assertTrue(allowed, day)
+            self.assertEqual(prediction_block_reason(et, weekday, before_open, already), "")
+
+    def test_new_year_2027_is_closed_for_prediction_and_scoring(self):
+        day = dt.date(2027, 1, 1)
+        self.assertFalse(is_nyse_session(day))
+        et = _et(2027, 1, 1, 8, 0)
+        allowed, weekday, before_open, already = prediction_allowed(et, day.isoformat(), {})
+        self.assertTrue(weekday)
+        self.assertTrue(before_open)
+        self.assertFalse(already)
+        self.assertFalse(allowed)
+        self.assertEqual(
+            prediction_block_reason(et, weekday, before_open, already),
+            "NYSE休場日",
+        )
 
     def test_after_open_still_blocks_a_regular_weekday(self):
         et = _et(2026, 12, 23, 9, 30)

@@ -697,10 +697,23 @@ def _observed_fixed(year, month, day):
     return d
 
 
+def _new_years_day(year):
+    """元日の終日休場。土曜のときは振替を置かない。日曜は月曜。
+
+    NYSE は 1月1日が土曜でも前日金曜（前年12月31日）を閉めない。
+    https://www.nyse.com/trade/hours-calendars
+    """
+    d = dt.date(year, 1, 1)
+    if d.weekday() == 5:
+        return None
+    if d.weekday() == 6:
+        return d + dt.timedelta(days=1)
+    return d
+
+
 def nyse_full_holidays(year):
     """NYSE の終日休場。早期引けは含まない（その日の公式終値は使う）。"""
     hol = {
-        _observed_fixed(year, 1, 1),
         _nth_weekday(year, 1, 0, 3),       # Martin Luther King Jr. Day
         _nth_weekday(year, 2, 0, 3),       # Washington's Birthday
         _easter_sunday(year) - dt.timedelta(days=2),
@@ -711,9 +724,9 @@ def nyse_full_holidays(year):
         _nth_weekday(year, 11, 3, 4),      # Thanksgiving
         _observed_fixed(year, 12, 25),
     }
-    # 元日が土曜なら、観測日は前年の12/31。
-    if dt.date(year + 1, 1, 1).weekday() == 5:
-        hol.add(dt.date(year, 12, 31))
+    new_year = _new_years_day(year)
+    if new_year is not None:
+        hol.add(new_year)
     return hol
 
 
@@ -738,6 +751,13 @@ def prediction_allowed(et, session, daily):
     already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
     allowed = weekday and before_open and not already and is_nyse_session(et.date())
     return allowed, weekday, before_open, already
+
+
+def prediction_block_reason(et, weekday, before_open, already):
+    """予測を止めた理由。休場の平日だけを返す。それ以外は空（既存ログの形を変えない）。"""
+    if weekday and before_open and not already and not is_nyse_session(et.date()):
+        return "NYSE休場日"
+    return ""
 
 
 def session_bar_confirmed(session_date, now_et):
@@ -1188,6 +1208,9 @@ def main(now=None, clock=None, anthropic_client=None, xai_transport=None,
             print(f"[llm_loop] 実行記録を書けませんでした: {type(e).__name__}")
 
     closed = sum(1 for r in rows if r["status"] == "closed")
+    block_reason = prediction_block_reason(et, weekday, before_open, already)
+    if block_reason:
+        print(f"[llm_loop] 新規予測を見送り: {block_reason}")
     print(f"[llm_loop] session={session} ET={et:%H:%M} weekday={weekday} "
           f"before_open={before_open} already_open={already}")
     print(f"[llm_loop] 新規予測 {n_new} 行 / 今回採点 {n_scored} 行 / "
