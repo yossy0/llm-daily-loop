@@ -330,10 +330,23 @@ def _observed_fixed(year, month, day):
     return d
 
 
+def _new_years_day(year):
+    """元日の終日休場。土曜のときは振替を置かない。日曜は月曜。
+
+    NYSE は 1月1日が土曜でも前日金曜（前年12月31日）を閉めない。
+    https://www.nyse.com/trade/hours-calendars
+    """
+    d = dt.date(year, 1, 1)
+    if d.weekday() == 5:
+        return None
+    if d.weekday() == 6:
+        return d + dt.timedelta(days=1)
+    return d
+
+
 def nyse_full_holidays(year):
     """NYSE の終日休場。早期引けは含まない（その日の公式終値は使う）。"""
     hol = {
-        _observed_fixed(year, 1, 1),
         _nth_weekday(year, 1, 0, 3),       # Martin Luther King Jr. Day
         _nth_weekday(year, 2, 0, 3),       # Washington's Birthday
         _easter_sunday(year) - dt.timedelta(days=2),
@@ -344,9 +357,9 @@ def nyse_full_holidays(year):
         _nth_weekday(year, 11, 3, 4),      # Thanksgiving
         _observed_fixed(year, 12, 25),
     }
-    # 元日が土曜なら、観測日は前年の12/31。
-    if dt.date(year + 1, 1, 1).weekday() == 5:
-        hol.add(dt.date(year, 12, 31))
+    new_year = _new_years_day(year)
+    if new_year is not None:
+        hol.add(new_year)
     return hol
 
 
@@ -356,6 +369,28 @@ def is_nyse_session(session_date):
         return False
     years = (session_date.year - 1, session_date.year, session_date.year + 1)
     return session_date not in set().union(*(nyse_full_holidays(y) for y in years))
+
+
+def prediction_allowed(et, session, daily):
+    """新規予測を作るか。
+
+    平日・寄り付き前・当日足なし、に加えて NYSE 終日休場は作らない。
+    休場の平日だけを追加で止める。立会日の三条件は元のまま。
+    already は確定足で絞る前の daily（取得した足の index）を使う。
+    戻り値は (allowed, weekday, before_open, already)。
+    """
+    weekday = et.weekday() < 5
+    before_open = et.time() < dt.time(9, 30)
+    already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
+    allowed = weekday and before_open and not already and is_nyse_session(et.date())
+    return allowed, weekday, before_open, already
+
+
+def prediction_block_reason(et, weekday, before_open, already):
+    """予測を止めた理由。休場の平日だけを返す。それ以外は空（既存ログの形を変えない）。"""
+    if weekday and before_open and not already and not is_nyse_session(et.date()):
+        return "NYSE休場日"
+    return ""
 
 
 def session_bar_confirmed(session_date, now_et):
@@ -569,16 +604,14 @@ def main():
     n_scored = score_rows(rows, daily, intraday, now_et=et)
     n_raw = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip()) - raw_before
 
-    # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし）──
+    # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし かつ NYSE 立会日）──
     n_new = 0
-    weekday = et.weekday() < 5
-    before_open = et.time() < dt.time(9, 30)
-    # 後知恵バイアス防止: そのセッションの足が既に存在するなら予測しない
-    already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
+    # already は prediction_allowed 内で、確定足に絞る前の daily を見る。
+    allowed, weekday, before_open, already = prediction_allowed(et, session, daily)
 
     predict_error = None
     try:
-        if weekday and before_open and not already:
+        if allowed:
             ctx = build_context(wl, daily)
             try:
                 preds = predict(ctx, session)
@@ -633,6 +666,9 @@ def main():
         write_log(rows)
 
     closed = sum(1 for r in rows if r["status"] == "closed")
+    block_reason = prediction_block_reason(et, weekday, before_open, already)
+    if block_reason:
+        print(f"[llm_loop] 新規予測を見送り: {block_reason}")
     print(f"[llm_loop] session={session} ET={et:%H:%M} weekday={weekday} "
           f"before_open={before_open} already_open={already}")
     print(f"[llm_loop] 新規予測 {n_new} 行 / 今回採点 {n_scored} 行 / "
