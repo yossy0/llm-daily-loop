@@ -44,6 +44,7 @@ code{background:#eef1f5;padding:1px 4px;border-radius:4px}
   <h1>LLM日足ループ — 監視ダッシュボード</h1>
   <div class="sub" id="src">読み込み中…</div>
   <div class="tabs" id="tabs"></div>
+  <div class="tabs" id="armtabs"></div>
   <div id="app"></div>
   <div class="foot">
     ※ 検証用の名目（ペーパー）計算。発注は行っていません。投資助言ではありません。<br>
@@ -54,13 +55,44 @@ code{background:#eef1f5;padding:1px 4px;border-radius:4px}
 <script>
 const CONF={3:0.067,2:0.04,1:0};
 const MIN_TRADES=8;
-let DATA=[], CUR="1d", chart=null;
+let DATA=[], CUR="1d", ARM="llm_catalyst", DUP_DROPPED=0, chart=null;
 
 function num(x){if(x==null)return null;const s=String(x).trim().replace('+','');if(!s)return null;const v=parseFloat(s);return isNaN(v)?null:v;}
 function costNet(r){const a=r-0.5;return a>0?a*0.75:a;}
 function mean(a){return a.length?a.reduce((x,y)=>x+y,0)/a.length:0;}
 function sd(a){if(a.length<2)return 0;const m=mean(a);return Math.sqrt(a.reduce((s,x)=>s+(x-m)*(x-m),0)/(a.length-1));}
 function tstat(a){const s=sd(a);return s?mean(a)/(s/Math.sqrt(a.length)):0;}
+// 表示用。tstat は 0 を返すまま。sd < 1e-12 または n<2 は計算しない。
+function tstatOrNone(a){
+  if(!a||a.length<2) return null;
+  const s=sd(a);
+  if(!(s>=1e-12)) return null;
+  return mean(a)/(s/Math.sqrt(a.length));
+}
+function fmtT(a){const t=tstatOrNone(a);return t==null?'（計算不能）':t.toFixed(2);}
+function tagOf(r){return (r&&r.strategy_tag||'').trim();}
+function crossSectionT(spreads){
+  if(!spreads||spreads.length<2) return {text:'（計算不能）', cls:''};
+  const s=sd(spreads);
+  if(s===0){
+    const t=tstat(spreads);
+    return {text:(t>=0?'+':'')+t.toFixed(2), cls:Math.abs(t)>2?'pos':'warnc'};
+  }
+  if(s<1e-12) return {text:'（計算不能）', cls:''};
+  const t=mean(spreads)/(s/Math.sqrt(spreads.length));
+  return {text:(t>=0?'+':'')+t.toFixed(2), cls:Math.abs(t)>2?'pos':'warnc'};
+}
+function dedupeRows(rows){
+  const seen=new Set(); const kept=[]; let dropped=0;
+  rows.forEach(r=>{
+    const pid=String(r.pred_id||'').trim();
+    if(!pid){kept.push(r);return;}
+    const key=tagOf(r)+'\0'+pid;
+    if(seen.has(key)){dropped++;return;}
+    seen.add(key); kept.push(r);
+  });
+  return {kept, dropped};
+}
 function pct(x,d=2){return (x>=0?'+':'')+x.toFixed(d)+'%';}
 function cls(x){return x>0?'pos':(x<0?'neg':'');}
 function card(k,v,c,n){return `<div class="card"><div class="k">${k}</div><div class="v ${c||''}">${v}</div>${n?`<div class="n">${n}</div>`:''}</div>`;}
@@ -77,17 +109,21 @@ function parseCSV(t){const rows=[];let i=0,f='',row=[],q=false;
  const h=rows.shift();
  return rows.filter(r=>r.length>1).map(r=>{const o={};h.forEach((k,j)=>o[k.trim()]=r[j]);return o});}
 
+function armList(){
+  return [...new Set(DATA.map(tagOf).filter(Boolean))].sort();
+}
 function render(){
-  const rows=DATA.filter(r=>r.horizon===CUR);
+  const rows=DATA.filter(r=>r.horizon===CUR && tagOf(r)===ARM);
   const tr=rows.filter(r=>(r.direction==='up'||r.direction==='down')&&num(r.net_return_pct)!==null);
   let h='';
 
   // lean / score 監視（初期の最重要チェック）
-  const leans=DATA.filter(r=>r.horizon===CUR&&r.lean);
+  const leans=rows.filter(r=>r.lean);
   const nUp=leans.filter(r=>r.lean==='up').length, nDn=leans.filter(r=>r.lean==='down').length;
   const dirs=rows.filter(r=>r.direction==='up'||r.direction==='down').length;
   const flats=rows.filter(r=>r.direction==='flat').length;
 
+  h+=`<div class="alert ${DUP_DROPPED?'a-warn':'a-info'}"><b>重複行を除外: ${DUP_DROPPED} 件。</b> 同一 strategy_tag と pred_id は最初の1行だけを集計。CSVは書き換えていない。</div>`;
   h+='<h2>予測の健全性（毎日まず見る）</h2><div class="cards">';
   h+=card('lean 内訳', `${nUp} / ${nDn}`, (nDn===0&&nUp>0)?'neg':'', 'up / down');
   h+=card('賭けた数(directional)', dirs, '', `見送り flat ${flats}`);
@@ -110,6 +146,7 @@ function render(){
 
   // 4階層。1〜3は賭けた行、4は全行の生リターン
   h+='<h2>成績（4階層 — 下ほど厳しい＝信頼できる）</h2>';
+  h+=`<div class="sub">主検定は horizon=1d のセッションtとクロスセクション。表示中の ${CUR} は ${CUR==='1d'?'主検定':'参考値'}。strategy_tag=${ARM||'(なし)'}。判定の目安（|t|&gt;2、30日）は変えていない。</div>`;
   if(tr.length){
   const net=tr.map(r=>num(r.net_return_pct));
   const ret=tr.map(r=>num(r.return_pct));
@@ -124,13 +161,13 @@ function render(){
   h+=card('方向的中率',(hit.filter(Boolean).length/tr.length*100).toFixed(1)+'%','','baseline 50.4%');
   h+=card('コスト後プラス率',(net.filter(x=>x>0).length/net.length*100).toFixed(1)+'%');
   h+=card('純益(平均)',pct(mean(net)),cls(mean(net)));
-  h+=card('t値',tstat(net).toFixed(2),Math.abs(tstat(net))>2?'pos':'warnc');
+  h+=card('t値',fmtT(net),(()=>{const t=tstatOrNone(net);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})());
   h+='</div>';
 
   h+='<h3>2. ★セッション単位 — 同日の相関を補正した"本当の"標本</h3><div class="cards">';
   h+=card('独立セッション',sm.length,sm.length<30?'warnc':'pos','目標30日');
   h+=card('セッション平均',pct(mean(sm)),cls(mean(sm)));
-  h+=card('t値(セッション)',tstat(sm).toFixed(2),Math.abs(tstat(sm))>2?'pos':'warnc','|t|>2が目安');
+  h+=card('t値(セッション)',fmtT(sm),(()=>{const t=tstatOrNone(sm);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})(),'|t|>2が目安');
   h+=card('プラスの日',`${sm.filter(x=>x>0).length}/${sm.length}`);
   h+='</div>';
   if(sm.length<30) h+=`<div class="alert a-warn">独立セッションが <b>${sm.length}日</b>。判定には <b>30日以上</b> 必要です。それまで結論を出さないこと。</div>`;
@@ -148,7 +185,7 @@ function render(){
   // 4. クロスセクション（賭けの return_pct ではなく、符号を変えない生リターン）
   h+='<h3>4. ★クロスセクション — 市場ベータが設計上ゼロ</h3>';
   h+='<div class="sub">raw_return_pct（方向で符号を変えない生リターン。flat を含む。lean または score が無い行は除外）</div>';
-  const byd={}; DATA.filter(r=>r.horizon===CUR&&(r.lean==='up'||r.lean==='down')&&num(r.score)!==null&&num(r.raw_return_pct)!==null)
+  const byd={}; rows.filter(r=>(r.lean==='up'||r.lean==='down')&&num(r.score)!==null&&num(r.raw_return_pct)!==null)
     .forEach(r=>{(byd[r.session_date]=byd[r.session_date]||[]).push(r)});
   const spreads=[];
   Object.keys(byd).sort().forEach(d=>{
@@ -159,12 +196,20 @@ function render(){
   if(spreads.length){
     h+='<div class="cards">';
     h+=card('long-short スプレッド',pct(mean(spreads)),cls(mean(spreads)),'up群 − down群');
-    h+=card('t値',tstat(spreads).toFixed(2),Math.abs(tstat(spreads))>2?'pos':'warnc');
+    const csT=crossSectionT(spreads);
+    h+=card('t値',csT.text,csT.cls);
     h+=card('プラスの日',`${spreads.filter(x=>x>0).length}/${spreads.length}`);
     h+='</div>';
     h+=`<div class="alert ${mean(spreads)>0?'a-ok':'a-warn'}">同じ日の中の差なので相場の上下は相殺済み。${mean(spreads)>0?'○ 銘柄選択に実力の兆候':'× 実力を確認できず'}</div>`;
   } else {
     h+='<div class="alert a-info">up/down 両方の lean がある日がまだ無く、検定不能です。</div>';
+  }
+
+  const armsNow=armList();
+  if(armsNow.includes('llm_catalyst') && armsNow.includes('grok_catalyst')){
+    h+='<h2>アーム差（grok_catalyst − llm_catalyst）</h2>';
+    h+=armDiffLine('1d','主検定');
+    h+=armDiffLine('3d','参考');
   }
 
   // エクイティ + 銘柄別（賭けた行だけ。クロスセクションとは別）
@@ -197,14 +242,64 @@ function render(){
   }
 }
 
+function mapSessionMean(arm, horizon){
+  const bys={};
+  DATA.filter(r=>tagOf(r)===arm && r.horizon===horizon).forEach(r=>{
+    if(r.direction!=='up' && r.direction!=='down') return;
+    const v=num(r.net_return_pct); if(v===null) return;
+    (bys[r.session_date]=bys[r.session_date]||[]).push(v);
+  });
+  const out={};
+  Object.keys(bys).forEach(d=>{out[d]=mean(bys[d]);});
+  return out;
+}
+function mapSpread(arm, horizon){
+  const byd={};
+  DATA.filter(r=>tagOf(r)===arm && r.horizon===horizon).forEach(r=>{
+    if((r.lean!=='up' && r.lean!=='down') || num(r.score)===null || num(r.raw_return_pct)===null) return;
+    (byd[r.session_date]=byd[r.session_date]||[]).push(r);
+  });
+  const out={};
+  Object.keys(byd).forEach(d=>{
+    const u=byd[d].filter(r=>r.lean==='up').map(r=>num(r.raw_return_pct));
+    const v=byd[d].filter(r=>r.lean==='down').map(r=>num(r.raw_return_pct));
+    if(u.length&&v.length) out[d]=mean(u)-mean(v);
+  });
+  return out;
+}
+function paired(left, right){
+  return Object.keys(left).filter(d=>Object.prototype.hasOwnProperty.call(right, d)).sort()
+    .map(d=>right[d]-left[d]);
+}
+function armDiffLine(horizon, role){
+  const sess=paired(mapSessionMean('llm_catalyst', horizon), mapSessionMean('grok_catalyst', horizon));
+  const cs=paired(mapSpread('llm_catalyst', horizon), mapSpread('grok_catalyst', horizon));
+  const fmt=vals=>{
+    if(!vals.length) return '平均 n/a  t=（計算不能）  (n=0日)';
+    const t=tstatOrNone(vals);
+    const tText=t==null?'（計算不能）':t.toFixed(2);
+    return `${pct(mean(vals))}　t=${tText}　(n=${vals.length}日)`;
+  };
+  return `<div class="sub">[${role}] horizon=${horizon}　セッション平均の差 ${fmt(sess)}　クロスセクション差 ${fmt(cs)}</div>`;
+}
 function tabs(){
   const t=document.getElementById('tabs');
-  t.innerHTML=['1d','3d'].map(h=>`<div class="tab ${h===CUR?'on':''}" data-h="${h}">horizon ${h}</div>`).join('');
+  t.innerHTML=['1d','3d'].map(h=>`<div class="tab ${h===CUR?'on':''}" data-h="${h}">horizon ${h}${h==='1d'?'（主検定）':'（参考）'}</div>`).join('');
   t.querySelectorAll('.tab').forEach(el=>el.onclick=()=>{CUR=el.dataset.h;tabs();render()});
+  const a=document.getElementById('armtabs');
+  const arms=armList();
+  if(!arms.includes(ARM)) ARM=arms.includes('llm_catalyst')?'llm_catalyst':(arms[0]||'');
+  a.innerHTML=arms.map(name=>`<div class="tab ${name===ARM?'on':''}" data-a="${name}">${name}</div>`).join('');
+  a.querySelectorAll('.tab').forEach(el=>el.onclick=()=>{ARM=el.dataset.a;tabs();render()});
 }
 
 fetch('./predictions_log.csv?_='+Date.now()).then(r=>r.text()).then(t=>{
-  DATA=parseCSV(t);
+  const parsed=parseCSV(t);
+  const deduped=dedupeRows(parsed);
+  DATA=deduped.kept;
+  DUP_DROPPED=deduped.dropped;
+  const present=armList();
+  ARM=present.includes('llm_catalyst')?'llm_catalyst':(present[0]||'');
   const sess=[...new Set(DATA.map(r=>r.session_date).filter(Boolean))];
   document.getElementById('src').innerHTML=
     `データ元: predictions_log.csv ・ ${DATA.length} 行 ・ セッション ${sess.length} 日 ・ 更新 ${new Date().toLocaleString('ja-JP')}`;
