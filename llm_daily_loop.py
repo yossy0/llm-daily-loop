@@ -383,9 +383,11 @@ def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_o
     pending = []
     new_ids = []
     new_keys = []
+    skipped = 0
     for p in preds:
         t = p["ticker"]
         if t not in ctx:
+            skipped += 1
             continue
         fields = normalize_new_prediction(p)
         for h in ("1d", "3d"):
@@ -414,6 +416,8 @@ def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_o
     rows.extend(pending)
     seen.update(new_ids)
     seen_keys.update(new_keys)
+    if skipped:
+        print(f"[{strategy_tag}] 銘柄リスト外のticker: {skipped}件を除外")
     return len(pending)
 
 

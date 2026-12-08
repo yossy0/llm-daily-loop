@@ -646,6 +646,42 @@ class ArmRunTest(unittest.TestCase):
         finally:
             m.build_context = saved
 
+    def test_out_of_list_tickers_are_counted_on_stdout_only(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        outside = ("ZZZZ", "QQQQ")
+
+        def body_for(items):
+            return self._grok_body(json.dumps(items), status="completed")
+
+        code, clean_out, clean_rows, clean_runs = self.drive(
+            _Client([self.pred()]),
+            lambda _body: body_for([self.pred()]),
+        )
+        self.assertIsNone(code)
+        self.assertNotIn("銘柄リスト外", clean_out)
+
+        for path in (self.log, self.runs):
+            os.remove(path)
+        mixed = [self.pred(), self.pred(ticker="ZZZZ"), self.pred(ticker="QQQQ")]
+        code, out, rows, runs = self.drive(
+            _Client(mixed),
+            lambda _body: body_for(mixed),
+        )
+        self.assertIsNone(code)
+        self.assertEqual(rows, clean_rows)
+        self.assertEqual(runs, clean_runs)
+        self.assertIn("[llm_catalyst] 銘柄リスト外のticker: 2件を除外", out)
+        self.assertIn("[grok_catalyst] 銘柄リスト外のticker: 2件を除外", out)
+        for name in (self.ticker, *outside):
+            self.assertNotIn(name, out)
+        log_text = open(self.log, encoding="utf-8").read()
+        runs_text = open(self.runs, encoding="utf-8").read()
+        self.assertNotIn("銘柄リスト外", log_text)
+        self.assertNotIn("銘柄リスト外", runs_text)
+        for name in outside:
+            self.assertNotIn(name, log_text)
+            self.assertNotIn(name, runs_text)
+
     def test_valid_claude_rows_keep_previous_fields(self):
         code, _out, rows, _runs = self.drive(_Client([
             self.pred(),
