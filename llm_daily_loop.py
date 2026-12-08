@@ -9,8 +9,9 @@ llm_daily_loop.py — LLM日足ループ（クラウド版・GitHub Actions）
       - direction: 実際に賭けるか（up/down/flat）＝選別。閾値未満は flat
   * 1予測 → 2行（horizon=1d / horizon=3d）を出力（別行で記録）
   * 満期の来た行を採点:
-      1d … その日の 寄り→引け
+      1d … その日の 寄り→引け（賭けた行は stop/target を執行）
       3d … その日の 寄り → 3営業日目の引け
+  * 全行の lean を raw_return_pct（方向で符号を変えない生リターン）に記録する
   * コスト: 往復0.5% + 利益のみ25%課税
 
 秘密情報: ANTHROPIC_API_KEY のみ（環境変数。コードに書かない）
@@ -40,7 +41,7 @@ COLS = ["pred_id","predict_date_jst","session_date","market","ticker","corr_buck
         "strategy_tag","lean","score","direction","entry_ref","target_pct","stop_pct",
         "horizon","confidence","catalyst_type","regime","thesis","status",
         "actual_open","actual_close","return_pct","net_return_pct","hit",
-        "exit_reason","notes"]
+        "exit_reason","notes","raw_return_pct"]
 
 
 def cost_net(r: float) -> float:
@@ -53,17 +54,19 @@ def load_watchlist():
         return [(r["ticker"], r.get("corr_bucket", "")) for r in csv.DictReader(f)]
 
 
-def read_log():
-    if not os.path.exists(LOG):
+def read_log(path=None):
+    path = path or LOG
+    if not os.path.exists(path):
         return []
-    with open(LOG, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
 
 
-def write_log(rows):
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=COLS)
+def write_log(rows, path=None):
+    path = path or LOG
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
         w.writeheader()
         for r in rows:
             w.writerow({c: r.get(c, "") for c in COLS})
@@ -71,21 +74,35 @@ def write_log(rows):
 
 # ─────────────────────────── データ ───────────────────────────
 
-def fetch_daily(tickers):
-    """日足（直近60日）。index は ET の日付。"""
-    data = yf.download(tickers, period="60d", interval="1d", progress=False,
-                       auto_adjust=False, group_by="ticker", threads=True)
+def _split_daily(data, tickers, min_rows):
+    """yfinance の日足を ticker -> DataFrame（index は市場の日付）に分ける。"""
     out = {}
+    if data is None or len(getattr(data, "index", [])) == 0:
+        return out
     for t in tickers:
         try:
             df = data[t] if isinstance(data.columns, pd.MultiIndex) else data
             df = df.dropna(subset=["Open", "Close"]).copy()
             df.index = pd.to_datetime(df.index).date
-            if len(df) >= 5:
+            if len(df) >= min_rows:
                 out[t] = df
         except Exception:
             continue
     return out
+
+
+def fetch_daily(tickers):
+    """日足（直近60日）。index は ET の日付。"""
+    data = yf.download(tickers, period="60d", interval="1d", progress=False,
+                       auto_adjust=False, group_by="ticker", threads=True)
+    return _split_daily(data, tickers, min_rows=5)
+
+
+def fetch_daily_range(tickers, start, end):
+    """日足（start 以上、end 未満）。取れない銘柄は結果に含めない。"""
+    data = yf.download(tickers, start=start, end=end, interval="1d", progress=False,
+                       auto_adjust=False, group_by="ticker", threads=True)
+    return _split_daily(data, tickers, min_rows=1)
 
 
 def fetch_news(ticker, k=4):
@@ -249,15 +266,207 @@ def managed_exit_1d(intr, session_date, direction, entry, target_pct, stop_pct):
     return (ret, close, "引け")
 
 
-def score_rows(rows, daily, intraday):
+def parse_score(value):
+    """数値にできる score だけを返す。空・不正は None（0 で埋めない）。"""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return float(s.replace("+", ""))
+    except ValueError:
+        return None
+
+
+def lean_and_score_present(row):
+    """クロスセクションに使う行か。欠けた lean / score は補完しない。"""
+    if str(row.get("lean", "")).strip() not in ("up", "down"):
+        return False
+    return parse_score(row.get("score")) is not None
+
+
+def _nth_weekday(year, month, weekday, n):
+    """month の n 回目の weekday（月曜=0）。"""
+    first = dt.date(year, month, 1)
+    shift = (weekday - first.weekday()) % 7
+    return first + dt.timedelta(days=shift + 7 * (n - 1))
+
+
+def _last_weekday(year, month, weekday):
+    if month == 12:
+        last = dt.date(year + 1, 1, 1) - dt.timedelta(days=1)
+    else:
+        last = dt.date(year, month + 1, 1) - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _easter_sunday(year):
+    """グレゴリオ暦の復活祭（日曜）。Good Friday はその2日前。"""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(year, month, day)
+
+
+def _observed_fixed(year, month, day):
+    """土曜は金曜、日曜は月曜にずらした休場日。年をまたいでもそのまま返す。"""
+    d = dt.date(year, month, day)
+    if d.weekday() == 5:
+        return d - dt.timedelta(days=1)
+    if d.weekday() == 6:
+        return d + dt.timedelta(days=1)
+    return d
+
+
+def nyse_full_holidays(year):
+    """NYSE の終日休場。早期引けは含まない（その日の公式終値は使う）。"""
+    hol = {
+        _observed_fixed(year, 1, 1),
+        _nth_weekday(year, 1, 0, 3),       # Martin Luther King Jr. Day
+        _nth_weekday(year, 2, 0, 3),       # Washington's Birthday
+        _easter_sunday(year) - dt.timedelta(days=2),
+        _last_weekday(year, 5, 0),         # Memorial Day
+        _observed_fixed(year, 6, 19),
+        _observed_fixed(year, 7, 4),
+        _nth_weekday(year, 9, 0, 1),       # Labor Day
+        _nth_weekday(year, 11, 3, 4),      # Thanksgiving
+        _observed_fixed(year, 12, 25),
+    }
+    # 元日が土曜なら、観測日は前年の12/31。
+    if dt.date(year + 1, 1, 1).weekday() == 5:
+        hol.add(dt.date(year, 12, 31))
+    return hol
+
+
+def is_nyse_session(session_date):
+    """週末と NYSE 終日休場は立会日ではない。臨時休場は未収録。"""
+    if session_date.weekday() >= 5:
+        return False
+    years = (session_date.year - 1, session_date.year, session_date.year + 1)
+    return session_date not in set().union(*(nyse_full_holidays(y) for y in years))
+
+
+def session_bar_confirmed(session_date, now_et):
+    """raw_return_pct に使ってよい足か。
+
+    立会日であり、かつその日の 16:00 ET 以降（過去日を含む）だけ True。
+    引け前・週末・終日休場は False。足が無い日は呼び出し側が空欄のまま残す。
+    """
+    if not is_nyse_session(session_date):
+        return False
+    if session_date < now_et.date():
+        return True
+    if session_date > now_et.date():
+        return False
+    return now_et.time() >= dt.time(16, 0)
+
+
+def confirmed_history(df, now_et):
+    """引け前・週末・終日休場の足を除く。残った Close だけを確定終値として使う。"""
+    if df is None or len(df) == 0:
+        return df
+    keep_idx = [i for i, d in enumerate(df.index) if session_bar_confirmed(d, now_et)]
+    return df.iloc[keep_idx]
+
+
+def horizon_prices(df, session_date, horizon):
+    """(寄り, ホライズンの引け, 引けの日付)。その日の足が無ければ None。
+
+    休場日の翌営業日にはずらさない。符号は変えない。日中足は使わない。
+    """
+    if session_date not in list(df.index):
+        return None
+    i = list(df.index).index(session_date)
+    try:
+        entry = float(df["Open"].iloc[i])
+    except (TypeError, ValueError, KeyError):
+        return None
+    if horizon == "1d":
+        j = i
+    elif horizon == "3d":
+        if i + 2 >= len(df):
+            return None
+        j = i + 2
+    else:
+        return None
+    try:
+        exitp = float(df["Close"].iloc[j])
+        exit_day = df.index[j]
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+    if entry == 0 or entry != entry or exitp != exitp:
+        return None
+    return entry, exitp, exit_day
+
+
+def fill_raw_return(row, df, now_et):
+    """空の raw_return_pct だけを、確定した日足終値から埋める。
+
+    未確定（16:00 ET 前）・週末・NYSE 終日休場、またはその終値が取れないときは
+    何も書かない。既存の raw_return_pct と他列は変えない。ここが唯一の数値代入。
+    """
+    if str(row.get("raw_return_pct", "")).strip():
+        return False
+    if not lean_and_score_present(row):
+        return False
+    try:
+        sd = dt.date.fromisoformat(row.get("session_date", ""))
+    except ValueError:
+        return False
+    if not session_bar_confirmed(sd, now_et):
+        return False
+    prices = horizon_prices(confirmed_history(df, now_et), sd, row.get("horizon", ""))
+    if prices is None:
+        return False
+    entry, exitp, exit_day = prices
+    if not session_bar_confirmed(exit_day, now_et):
+        return False
+    row["raw_return_pct"] = f"{(exitp - entry) / entry * 100.0:+.2f}"
+    return True
+
+
+def fill_raw_returns(rows, daily, now_et):
+    """確定日足だけで raw_return_pct の空欄を埋める。埋めた行数を返す。"""
+    filled = 0
+    for row in rows:
+        df = daily.get(row.get("ticker"))
+        if df is not None and fill_raw_return(row, df, now_et):
+            filled += 1
+    return filled
+
+
+def score_rows(rows, daily, intraday, now_et=None):
     """満期の来た open 行を採点。1dは日中足で stop/target を執行（無ければ日足引けにフォールバック）、
     3dは日足の3営業日目引け（従来通り。※新規3dは flat のため実際には対象外）。
-    データが無ければ open のまま（捏造しない）。"""
+    あわせて、lean と score がある行へ raw_return_pct（符号を変えない生リターン）を記録する。
+    使う足は 16:00 ET を過ぎた確定足だけ。未確定の当日足では採点しない。
+    データが無ければ open のまま、raw_return_pct も空欄のまま（捏造しない）。"""
+    if now_et is None:
+        now_et = dt.datetime.now(ET)
+    confirmed = {}
+    for ticker, df in daily.items():
+        sub = confirmed_history(df, now_et)
+        if sub is not None and len(sub):
+            confirmed[ticker] = sub
     scored = 0
     for r in rows:
-        if r["status"] != "open" or r["direction"] not in ("up", "down"):
+        df = confirmed.get(r.get("ticker"))
+        if df is not None:
+            fill_raw_return(r, df, now_et)
+        if r.get("status") != "open" or r.get("direction") not in ("up", "down"):
             continue
-        df = daily.get(r["ticker"])
         if df is None:
             continue
         try:
@@ -355,59 +564,81 @@ def main():
     rows = read_log()
     seen = {r["pred_id"] for r in rows}
 
-    # ── 採点（先に実行）──
-    n_scored = score_rows(rows, daily, intraday)
+    # ── 採点（先に実行）。未確定の当日足は score_rows 側で除外する ──
+    raw_before = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip())
+    n_scored = score_rows(rows, daily, intraday, now_et=et)
+    n_raw = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip()) - raw_before
 
-    # ── 予測（平日 かつ 寄り付き前 のみ）──
+    # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし）──
     n_new = 0
     weekday = et.weekday() < 5
     before_open = et.time() < dt.time(9, 30)
     # 後知恵バイアス防止: そのセッションの足が既に存在するなら予測しない
     already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
 
-    if weekday and before_open and not already:
-        ctx = build_context(wl, daily)
-        preds = predict(ctx, session)
-        bucket_of = dict(wl)
-        for p in preds:
-            t = p.get("ticker")
-            if t not in ctx:
-                continue
-            lean = p.get("lean", "up")
-            score = float(p.get("score", 0) or 0)
-            direction = p.get("direction", "flat")
-            if direction in ("up", "down") and score < SCORE_THRESHOLD:
-                direction = "flat"          # 閾値未満は見送り（選別を維持）
-            conf = 3 if score >= 0.75 else (2 if score >= SCORE_THRESHOLD else 1)
-            for h in ("1d", "3d"):
-                pid = f"{session}-{t}-{h}"
-                if pid in seen:
-                    continue
-                # 3d は「賭け」から外す（測定用に lean/score は残すが direction=flat）
-                row_dir = direction if h == "1d" else "flat"
-                rows.append({
-                    "pred_id": pid,
-                    "predict_date_jst": now.astimezone(JST).strftime("%Y-%m-%d %H:%M"),
-                    "session_date": session, "market": "US", "ticker": t,
-                    "corr_bucket": bucket_of.get(t, ""), "strategy_tag": "llm_catalyst",
-                    "lean": lean, "score": f"{score:.2f}", "direction": row_dir,
-                    "entry_ref": "session_open", "target_pct": "+1.2", "stop_pct": "-0.8",
-                    "horizon": h, "confidence": conf,
-                    "catalyst_type": p.get("catalyst_type", ""), "regime": "",
-                    "thesis": str(p.get("thesis", ""))[:300], "status": "open",
-                    "actual_open": "", "actual_close": "", "return_pct": "",
-                    "net_return_pct": "", "hit": "", "exit_reason": "",
-                    "notes": f"model={MODEL}",
-                })
-                seen.add(pid)
-                n_new += 1
+    predict_error = None
+    try:
+        if weekday and before_open and not already:
+            ctx = build_context(wl, daily)
+            try:
+                preds = predict(ctx, session)
+            except Exception as e:
+                # キー値は出さない。採点結果は finally で保存する。
+                predict_error = e
+                preds = []
+                print(f"[llm_loop] 予測に失敗したため新規行は作りません: {type(e).__name__}: {e}")
+            if predict_error is None:
+                bucket_of = dict(wl)
+                for p in preds:
+                    t = p.get("ticker")
+                    if t not in ctx:
+                        continue
+                    lean_raw = str(p.get("lean") or "").strip().lower()
+                    lean = lean_raw if lean_raw in ("up", "down") else ""
+                    score_val = parse_score(p.get("score"))
+                    direction = p.get("direction", "flat")
+                    if score_val is None:
+                        if direction in ("up", "down"):
+                            direction = "flat"  # 確信度が無い賭けは作らない
+                    elif direction in ("up", "down") and score_val < SCORE_THRESHOLD:
+                        direction = "flat"      # 閾値未満は見送り（選別を維持）
+                    if score_val is None:
+                        score_s, conf = "", 1
+                    else:
+                        score_s = f"{score_val:.2f}"
+                        conf = 3 if score_val >= 0.75 else (2 if score_val >= SCORE_THRESHOLD else 1)
+                    for h in ("1d", "3d"):
+                        pid = f"{session}-{t}-{h}"
+                        if pid in seen:
+                            continue
+                        # 3d は「賭け」から外す（測定用に lean/score は残すが direction=flat）
+                        row_dir = direction if h == "1d" else "flat"
+                        rows.append({
+                            "pred_id": pid,
+                            "predict_date_jst": now.astimezone(JST).strftime("%Y-%m-%d %H:%M"),
+                            "session_date": session, "market": "US", "ticker": t,
+                            "corr_bucket": bucket_of.get(t, ""), "strategy_tag": "llm_catalyst",
+                            "lean": lean, "score": score_s, "direction": row_dir,
+                            "entry_ref": "session_open", "target_pct": "+1.2", "stop_pct": "-0.8",
+                            "horizon": h, "confidence": conf,
+                            "catalyst_type": p.get("catalyst_type", ""), "regime": "",
+                            "thesis": str(p.get("thesis", ""))[:300], "status": "open",
+                            "actual_open": "", "actual_close": "", "return_pct": "",
+                            "net_return_pct": "", "hit": "", "exit_reason": "",
+                            "notes": f"model={MODEL}", "raw_return_pct": "",
+                        })
+                        seen.add(pid)
+                        n_new += 1
+    finally:
+        write_log(rows)
 
-    write_log(rows)
     closed = sum(1 for r in rows if r["status"] == "closed")
     print(f"[llm_loop] session={session} ET={et:%H:%M} weekday={weekday} "
           f"before_open={before_open} already_open={already}")
     print(f"[llm_loop] 新規予測 {n_new} 行 / 今回採点 {n_scored} 行 / "
-          f"累計 {len(rows)} 行 (closed={closed})")
+          f"raw_return_pct 新規 {n_raw} 行 / 累計 {len(rows)} 行 (closed={closed})")
+    if predict_error is not None:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

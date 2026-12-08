@@ -1,11 +1,16 @@
 name: llm-daily-loop
 
 # 米国市場の【寄り付き前】に1日1回実行（後知恵バイアス防止）。
-#   12:30 UTC = 08:30 ET(夏) / 07:30 ET(冬)  … いずれも 09:30 ET の寄り付き前
-# スクリプト側でも「平日 かつ 寄り付き前 かつ 当日の足が未生成」を再確認する。
+#   cron 05:05 UTC = 01:05 ET(夏) / 00:05 ET(冬)。いずれも 09:30 ET より前。
+#   旧 08:05 UTC は開始が中央値で約5.5時間遅れ、寄り付き前後にずれて
+#   新規予測が欠ける日があった。三重ガード（平日・寄り前・当日足なし）は
+#   スクリプト側のまま。遅延が夏は約8.5時間、冬は約9.5時間を超えると、
+#   その回は予測を作らない。
+# 公開リポジトリで60日活動が無いと GitHub が schedule を止める。
+# 止まったあとの再開は Actions 画面の Enable workflow が必要。
 on:
   schedule:
-    - cron: "5 8 * * 1-5"
+    - cron: "5 5 * * 1-5"
   workflow_dispatch:
     inputs:
       smoke:
@@ -32,6 +37,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run LLM daily loop
+        id: loop
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_MODEL: claude-sonnet-4-6
@@ -43,6 +49,7 @@ jobs:
           fi
 
       - name: Commit log
+        if: ${{ !cancelled() }}
         run: |
           git config user.name  "llm-loop-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -53,3 +60,7 @@ jobs:
             git commit -m "llm log update: $(date -u +%FT%TZ)"
             git push
           fi
+
+      - name: Fail the job if the loop failed
+        if: ${{ steps.loop.outcome == 'failure' }}
+        run: exit 1
