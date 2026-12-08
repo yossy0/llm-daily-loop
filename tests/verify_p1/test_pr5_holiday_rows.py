@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import io
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -40,8 +42,17 @@ def _frame(dates: list[dt.date]) -> pd.DataFrame:
     )
 
 
+def _sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _run(monkeypatch, tmp_path, when: dt.datetime, include_today: bool):
     assert when.tzinfo is not None
+    # monkeypatch する前のパスが、本体が追記する本物の台帳。
+    real_runs = Path(loop.RUNS)
+    runs_before = _sha256(real_runs)
     fixed = when.astimezone(dt.timezone.utc)
 
     class Frozen(dt.datetime):
@@ -70,12 +81,14 @@ def _run(monkeypatch, tmp_path, when: dt.datetime, include_today: bool):
         ]
 
     log_path = tmp_path / "predictions_log.csv"
+    runs_path = tmp_path / "arm_runs.csv"
     monkeypatch.setattr(loop, "fetch_daily", fetch_daily)
     monkeypatch.setattr(loop, "fetch_intraday", lambda tickers: {})
     monkeypatch.setattr(loop, "fetch_news", lambda *a, **k: [])
     monkeypatch.setattr(loop, "load_watchlist", lambda: [("AAA", "b"), ("BBB", "b")])
     monkeypatch.setattr(loop, "predict", predict)
     monkeypatch.setattr(loop, "LOG", str(log_path))
+    monkeypatch.setattr(loop, "RUNS", str(runs_path))
     monkeypatch.setattr(loop.yf, "download", lambda *a, **k: (_ for _ in ()).throw(AssertionError("yfinance を呼んだ")))
 
     buf = io.StringIO()
@@ -85,6 +98,7 @@ def _run(monkeypatch, tmp_path, when: dt.datetime, include_today: bool):
             code = 0
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
+    assert _sha256(real_runs) == runs_before, "docs/arm_runs.csv がテストの実行で変わった"
     rows = []
     if log_path.exists():
         with log_path.open(newline="", encoding="utf-8") as fh:
