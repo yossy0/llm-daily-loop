@@ -77,12 +77,9 @@ RUN_COLS = [
     "x_search_calls", "web_search_calls", "citation_count",
 ]
 
-# 新規行の direction を既存の値域へ寄せる。前後空白と大文字小文字は無視する。
-_DIRECTION_MAP = {
-    "up": "up", "long": "up", "buy": "up",
-    "down": "down", "short": "down", "sell": "down",
-    "flat": "flat", "hold": "flat", "neutral": "flat",
-}
+# 新規行の direction は、前後空白と大文字小文字だけを揃える。
+# long / short / buy などの別名へは対応づけない。
+_DIRECTION_VALUES = ("up", "down", "flat")
 
 COLS = ["pred_id","predict_date_jst","session_date","market","ticker","corr_bucket",
         "strategy_tag","lean","score","direction","entry_ref","target_pct","stop_pct",
@@ -277,9 +274,11 @@ def predict(ctx, session_date, regime_hint="", client=None, user_prompt=None, ca
 def normalize_new_prediction(p):
     """新規行の lean / score / direction。既存行の読み直しには使わない。
 
-    score が nan / inf / 0〜1 の外なら score は空欄、direction は flat。
-    direction が値域に寄らないときも同じ。キーが無い direction は flat のまま、
-    score が妥当なら score は残す（従来の欠測と同じ）。
+    direction は前後の空白と大文字小文字だけを揃える。別名は up/down/flat にしない。
+    揃えた結果が up/down/flat でなければ不正値とし、score は空欄、direction は flat。
+    score が nan / inf / 0〜1 の外のときも同じ。
+    キーが無い direction は flat のまま、score が妥当なら score は残す（従来の欠測と同じ）。
+    lean は up/down 以外を空欄にする既存の処理のまま。
     """
     lean_raw = str(p.get("lean") or "").strip().lower()
     lean = lean_raw if lean_raw in ("up", "down") else ""
@@ -293,8 +292,8 @@ def normalize_new_prediction(p):
             direction = None
             direction_invalid = True
         else:
-            direction = _DIRECTION_MAP.get(str(raw).strip().lower())
-            direction_invalid = direction is None
+            direction = str(raw).strip().lower()
+            direction_invalid = direction not in _DIRECTION_VALUES
 
     score_invalid = False
     score_val = parse_score(p.get("score"))

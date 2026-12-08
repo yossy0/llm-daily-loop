@@ -69,18 +69,20 @@ class NormalizeTest(unittest.TestCase):
             self.assertEqual(got["direction"], "flat", p)
             self.assertEqual(got["confidence"], 1, p)
 
-    def test_direction_synonyms_enter_the_existing_domain(self):
-        self.assertEqual(m.normalize_new_prediction(
-            {"lean": "up", "score": 0.72, "direction": "UP"})["direction"], "up")
-        self.assertEqual(m.normalize_new_prediction(
-            {"lean": "up", "score": 0.80, "direction": " long "})["direction"], "up")
-        self.assertEqual(m.normalize_new_prediction(
-            {"lean": "down", "score": 0.80, "direction": "short"})["direction"], "down")
-        self.assertEqual(m.normalize_new_prediction(
-            {"lean": "up", "score": 0.40, "direction": "hold"})["direction"], "flat")
-        held = m.normalize_new_prediction(
-            {"lean": "up", "score": 0.40, "direction": "hold"})
-        self.assertEqual(held["score"], "0.40")
+    def test_direction_normalization_is_only_case_and_whitespace(self):
+        up = m.normalize_new_prediction(
+            {"lean": "up", "score": 0.72, "direction": "  UP  "})
+        self.assertEqual(up["direction"], "up")
+        self.assertEqual(up["score"], "0.72")
+        flat = m.normalize_new_prediction(
+            {"lean": "down", "score": 0.80, "direction": "Flat"})
+        self.assertEqual(flat["direction"], "flat")
+        self.assertEqual(flat["score"], "0.80")
+        for alias in ("long", " long ", "short", "buy", "sell", "hold", "bullish"):
+            got = m.normalize_new_prediction(
+                {"lean": "up", "score": 0.80, "direction": alias})
+            self.assertEqual(got["direction"], "flat", alias)
+            self.assertEqual(got["score"], "", alias)
 
 
 class _Client:
@@ -255,6 +257,8 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(grok_run["status"], "ok")
         self.assertEqual(grok_run["cost_in_usd_ticks"], "158500")
         self.assertEqual(grok_run["model_returned"], "grok-4.7-returned")
+        claude_run = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
+        self.assertEqual(claude_run["model_returned"], "claude-sonnet-4-6")
         self.assertEqual(grok_run["tools_specified"], "no")
         self.assertEqual(grok_run["x_search_calls"], "0")
         self.assertEqual(grok_run["web_search_calls"], "0")
@@ -373,7 +377,7 @@ class ArmRunTest(unittest.TestCase):
 
         def transport(_body):
             return {
-                "model": "grok-4.7",
+                "model": "grok-4.7-returned",
                 "output": [{"type": "message", "content": [
                     {"type": "output_text", "text": "not-json"},
                 ]}],
@@ -387,6 +391,7 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(grok["status"], "error")
         self.assertIn("JSON", grok["reason"])
         self.assertEqual(grok["cost_in_usd_ticks"], "99")
+        self.assertEqual(grok["model_returned"], "grok-4.7-returned")
         self.assertEqual(grok["x_search_calls"], "")
         self.assertEqual(grok["citation_count"], "")
 
