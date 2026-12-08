@@ -101,9 +101,10 @@ def test_arms_are_not_pooled_and_difference_t_is_grok_minus_claude(capsys):
     expected = _t(diffs)
     diff_block = text.split("アーム差", 1)[1]
     assert "grok_catalyst − llm_catalyst" in text or "grok_catalyst - llm_catalyst" in text
-    assert f"{expected:+.2f}" in diff_block.split("3d", 1)[0]
-    assert "horizon=1d" in diff_block and "主検定" in diff_block
-    assert "参考" in diff_block
+    one_d_lines = [ln for ln in diff_block.splitlines() if "horizon=1d" in ln and "セッション平均の差" in ln]
+    assert one_d_lines, diff_block
+    assert f"{expected:+.2f}" in one_d_lines[0]
+    assert "主検定" in diff_block and "参考" in diff_block
 
 
 def _write(rows):
@@ -122,13 +123,13 @@ def test_pick_higher_t_is_gone_and_primary_is_1d():
     assert "高い方を採用" not in src
     rows = [
         _row(pred_id="2026-07-16-AAA-1d", session_date="2026-07-16", ticker="AAA",
-             horizon="1d", net_return_pct="+1.00", raw_return_pct="+1.00"),
+             horizon="1d", net_return_pct="+1.00", return_pct="+1.00", raw_return_pct="+1.00"),
         _row(pred_id="2026-07-17-AAA-1d", session_date="2026-07-17", ticker="AAA",
-             horizon="1d", net_return_pct="-2.00", raw_return_pct="-2.00", lean="down"),
+             horizon="1d", net_return_pct="-2.00", return_pct="-2.00", raw_return_pct="-2.00", lean="down"),
         _row(pred_id="2026-07-16-AAA-3d", session_date="2026-07-16", ticker="AAA",
-             horizon="3d", direction="flat", net_return_pct="+4.00", raw_return_pct="+4.00"),
+             horizon="3d", direction="flat", net_return_pct="+4.00", return_pct="+4.00", raw_return_pct="+4.00"),
         _row(pred_id="2026-07-17-BBB-3d", session_date="2026-07-17", ticker="BBB",
-             horizon="3d", direction="up", net_return_pct="-1.00", raw_return_pct="-1.00", lean="down"),
+             horizon="3d", direction="up", net_return_pct="-1.00", return_pct="-1.00", raw_return_pct="-1.00", lean="down"),
     ]
     path = _write(rows)
     proc = subprocess.run(
@@ -297,22 +298,26 @@ def test_n_below_2_displays_funou_not_zero():
         cwd=BRANCH, capture_output=True, text=True, check=False,
     )
     text = proc.stdout
-    # セッションは1日、クロスセクションも1日。どちらも n<2。
+    # n<2 の表示用 t（主検定）は計算不能。■4 は sd=0 扱いなので P0 と同じ t=+0.00。
     assert "計算不能" in text
-    assert "t=+0.00" not in text and "t=0.00" not in text
+    section4 = text.split("■ 4.", 1)[1]
+    assert "t=+0.00" in section4
+    assert "e+" not in section4.lower()
 
 
 def test_tiny_sd_cross_section_displays_funou():
-    """sd<1e-12 のクロスセクション表示も計算不能。"""
+    """0 でない極小 sd のクロスセクションは計算不能。ちょうど 0 は別テスト。"""
+    ups = ["0.001", "0.0010000000000002", "0.0009999999999999", "0.0010000000000001"]
+    days = ("2026-07-16", "2026-07-17", "2026-07-20", "2026-07-21")
     rows = []
-    for day in ("2026-07-16", "2026-07-17", "2026-07-20"):
+    for day, up in zip(days, ups):
         rows.append(_row(
             pred_id=f"{day}-U-1d", session_date=day, ticker="U", lean="up", direction="up",
-            net_return_pct="+1.00", return_pct="+1.00", raw_return_pct="+1.00",
+            net_return_pct="+1.00", return_pct="+1.00", raw_return_pct=up,
         ))
         rows.append(_row(
             pred_id=f"{day}-D-1d", session_date=day, ticker="D", lean="down", direction="down",
-            net_return_pct="-0.40", return_pct="-0.40", raw_return_pct="-1.00",
+            net_return_pct="-0.40", return_pct="-0.40", raw_return_pct="0",
         ))
     proc = subprocess.run(
         [sys.executable, str(BRANCH / "analyze_predlog.py"), str(_write(rows))],

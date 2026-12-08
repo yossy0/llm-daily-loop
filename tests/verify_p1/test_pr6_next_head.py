@@ -15,23 +15,24 @@ BRANCH = Path(os.environ.get("VERIFY_BRANCH_ROOT", Path(__file__).resolve().pare
 
 def _row(**kw):
     base = {
-        "pred_id": kw.get("pred_id", ""),
-        "session_date": kw["session_date"],
-        "ticker": kw.get("ticker", "AAA"),
-        "strategy_tag": kw.get("strategy_tag", "llm_catalyst"),
-        "lean": kw.get("lean", "up"),
+        "pred_id": "",
+        "session_date": "",
+        "ticker": "AAA",
+        "strategy_tag": "llm_catalyst",
+        "lean": "up",
         "score": "0.70",
-        "direction": kw.get("direction", "flat"),
+        "direction": "flat",
         "horizon": "1d",
         "net_return_pct": "",
-        "raw_return_pct": kw.get("raw_return_pct", ""),
+        "raw_return_pct": "",
     }
+    base.update(kw)
     return base
 
 
 def _write(rows, path: Path):
     fields = ["pred_id", "session_date", "ticker", "strategy_tag", "lean", "score",
-              "direction", "horizon", "net_return_pct", "raw_return_pct"]
+              "direction", "horizon", "net_return_pct", "return_pct", "raw_return_pct"]
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
@@ -84,18 +85,44 @@ def test_strategy_tag_whitespace_trimmed_in_python_and_js(tmp_path):
     rows = [
         _row(pred_id="2026-07-16-AAA-1d", session_date="2026-07-16", ticker="AAA",
              strategy_tag=" llm_catalyst ", direction="up", net_return_pct="+1.00",
-             raw_return_pct="+1.00"),
+             return_pct="+1.00", raw_return_pct="+1.00"),
         _row(pred_id="2026-07-17-AAA-1d", session_date="2026-07-17", ticker="AAA",
-             strategy_tag=" llm_catalyst ", direction="up", net_return_pct="-2.00",
-             raw_return_pct="-1.00", lean="down"),
+             strategy_tag="llm_catalyst", direction="up", net_return_pct="-2.00",
+             return_pct="-2.00", raw_return_pct="-1.00", lean="down"),
     ]
     text = _run(_write_and_return(rows, tmp_path / "ws.csv"))
-    assert "strategy_tag = llm_catalyst" in text or "llm_catalyst" in text
-    assert " llm_catalyst " not in text.split("読込:", 1)[-1]
+    # 空白の有無でアームが割れず、トレード 2 件が llm_catalyst 一つに入る。
+    assert "トレード単位 (n=2)" in text
+    assert "トレード単位 (n=1)" not in text
+    assert "strategy_tag =  llm_catalyst" not in text
 
     html = (BRANCH / "docs" / "index.html").read_text(encoding="utf-8")
-    # 行フィルタが trim 済みのタグと比較していること。
-    assert "(r.strategy_tag||'').trim()" in html or "(r.strategy_tag || '').trim()" in html
+    script = html.split("<script>", 1)[1].split("fetch(", 1)[0]
+    node = r"""
+const api = new Function(process.env.SRC + `
+  return { tagOf, armList, setData(d){ DATA = d; } };
+`);
+const apiObj = api();
+const rows = [
+  {strategy_tag:' llm_catalyst ', horizon:'1d', pred_id:'a', direction:'up', lean:'up', score:'0.7', net_return_pct:'1', raw_return_pct:'1'},
+  {strategy_tag:'llm_catalyst', horizon:'1d', pred_id:'b', direction:'up', lean:'up', score:'0.7', net_return_pct:'1', raw_return_pct:'1'},
+];
+apiObj.setData(rows);
+const arms = apiObj.armList();
+const matched = rows.filter(r => apiObj.tagOf(r) === 'llm_catalyst');
+if (arms.length !== 1 || arms[0] !== 'llm_catalyst' || matched.length !== 2) {
+  console.log(JSON.stringify({arms, matched: matched.length}));
+  process.exit(1);
+}
+console.log('ok');
+"""
+    import os, subprocess
+    proc = subprocess.run(
+        ["node", "-e", node],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "SRC": script},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_js_dedupe_rows_has_one_author_test():
