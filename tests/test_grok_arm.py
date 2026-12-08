@@ -267,6 +267,10 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(grok_run["model_returned"], "grok-4.7-returned")
         claude_run = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
         self.assertEqual(claude_run["model_returned"], "claude-sonnet-4-6")
+        self.assertEqual(grok_run["grok_truncated"], "")
+        self.assertEqual(grok_run["grok_incomplete_reason"], "")
+        self.assertEqual(claude_run["grok_truncated"], "")
+        self.assertEqual(claude_run["grok_incomplete_reason"], "")
         self.assertEqual(grok_run["tools_specified"], "no")
         self.assertEqual(grok_run["x_search_calls"], "0")
         self.assertEqual(grok_run["web_search_calls"], "0")
@@ -550,6 +554,89 @@ class ArmRunTest(unittest.TestCase):
         self.assertEqual(rows, [])
         claude = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
         self.assertEqual(claude["status"], "no_rows")
+        self.assertEqual(claude["grok_truncated"], "")
+
+    def _grok_body(self, text, **extra):
+        body = {
+            "model": "grok-4.7",
+            "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": text},
+            ]}],
+            "usage": {"cost_in_usd_ticks": 7},
+        }
+        body.update(extra)
+        return body
+
+    def test_incomplete_max_output_tokens_is_recorded_without_changing_status(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+
+        def transport(_body):
+            return self._grok_body(
+                json.dumps([self.pred()]),
+                status="incomplete",
+                incomplete_details={"reason": "max_output_tokens"},
+            )
+
+        code, _out, rows, runs = self.drive(_Client([self.pred()]), transport)
+        self.assertIsNone(code)
+        self.assertEqual(len([r for r in rows if r["strategy_tag"] == "grok_catalyst"]), 2)
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        self.assertEqual(grok["status"], "ok")
+        self.assertEqual(grok["grok_truncated"], "true")
+        self.assertEqual(grok["grok_incomplete_reason"], "max_output_tokens")
+
+        os.remove(self.log)
+        os.remove(self.runs)
+
+        def truncated(_body):
+            return self._grok_body(
+                "[{\"ticker\":",
+                status="incomplete",
+                incomplete_details={"reason": "max_output_tokens"},
+            )
+
+        code, _out, rows, runs = self.drive(_Client([self.pred()]), truncated)
+        self.assertIsNone(code)
+        self.assertFalse(any(r["strategy_tag"] == "grok_catalyst" for r in rows))
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        self.assertEqual(grok["status"], "error")
+        self.assertEqual(grok["grok_truncated"], "true")
+        self.assertEqual(grok["grok_incomplete_reason"], "max_output_tokens")
+
+    def test_completed_response_is_not_truncated(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+
+        def transport(_body):
+            return self._grok_body(
+                json.dumps([self.pred()]),
+                status="completed",
+                incomplete_details=None,
+            )
+
+        _code, _out, _rows, runs = self.drive(_Client([self.pred()]), transport)
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        self.assertEqual(grok["status"], "ok")
+        self.assertEqual(grok["grok_truncated"], "false")
+        self.assertEqual(grok["grok_incomplete_reason"], "")
+
+    def test_missing_status_leaves_truncation_blank(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+
+        def transport(_body):
+            body = self._grok_body(json.dumps([self.pred()]))
+            self.assertNotIn("status", body)
+            return body
+
+        _code, _out, rows, runs = self.drive(_Client([self.pred()]), transport)
+        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+        claude = [r for r in runs if r["strategy_tag"] == "llm_catalyst"][0]
+        self.assertEqual(grok["grok_truncated"], "")
+        self.assertEqual(grok["grok_incomplete_reason"], "")
+        self.assertEqual(claude["grok_truncated"], "")
+        self.assertEqual(
+            [r["strategy_tag"] for r in rows if r["strategy_tag"] == "llm_catalyst"],
+            ["llm_catalyst", "llm_catalyst"],
+        )
 
 
 if __name__ == "__main__":

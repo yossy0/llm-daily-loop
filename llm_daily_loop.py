@@ -65,9 +65,10 @@ GROK_PRICE_INPUT_PER_M = 2.00
 GROK_PRICE_OUTPUT_PER_M = 6.00
 GROK_PRICE_INPUT_LONG_PER_M = 4.00
 GROK_PRICE_OUTPUT_LONG_PER_M = 12.00
-# Responses API の max_output_tokens（移行ガイドが Chat Completions の max_tokens に対応させる）。
-# Claude の max_tokens=8000 にそろえる。推論トークンがこの上限に含まれるかは未確認。
-# 見込みは、含まれるか不明なため出力 16000 トークンで多めに見る。
+# Responses API の max_output_tokens。見える回答だけを制限し、reasoning と
+# function call のトークンは数に入らない。
+# https://docs.grok.com/developers/model-capabilities/text/best-practices
+# Claude の max_tokens=8000 にそろえる。見込みは推論分の課金を見て 16000 のまま。
 GROK_MAX_OUTPUT_TOKENS = 8000
 GROK_EST_OUTPUT_TOKENS = 16_000
 
@@ -79,6 +80,8 @@ RUN_COLS = [
     "started_at_utc", "finished_at_utc", "tools_specified",
     "x_search_calls", "web_search_calls", "citation_count",
     "grok_called_at_utc",
+    "grok_truncated",
+    "grok_incomplete_reason",
 ]
 
 # 新規行の direction は、前後空白と大文字小文字だけを揃える。
@@ -503,6 +506,33 @@ def _detail_count(usage, name):
     if isinstance(v, bool) or not isinstance(v, int):
         return ""
     return str(v)
+
+
+def grok_truncation_fields(body):
+    """Responses API の切れ。戻り値は (grok_truncated, grok_incomplete_reason)。
+
+    status が無い、または completed / incomplete 以外なら空欄。
+    status が incomplete のときだけ true。理由は incomplete_details.reason。
+    https://docs.grok.com/developers/rest-api-reference/inference/responses
+    https://docs.grok.com/developers/model-capabilities/text/best-practices
+    """
+    if not isinstance(body, dict) or "status" not in body:
+        return "", ""
+    status = body.get("status")
+    if not isinstance(status, str) or not status.strip():
+        return "", ""
+    status = status.strip().lower()
+    reason = ""
+    details = body.get("incomplete_details")
+    if isinstance(details, dict):
+        raw = details.get("reason")
+        if isinstance(raw, str):
+            reason = raw.strip()
+    if status == "incomplete":
+        return "true", reason
+    if status == "completed":
+        return "false", ""
+    return "", ""
 
 
 def _citation_count(body):
@@ -1137,6 +1167,7 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
         grok_status = "no_rows"
     else:
         grok_status = "ok"
+    truncated, incomplete_reason = grok_truncation_fields(resp)
     add(
         grok_status, reason,
         cost_in_usd_ticks="" if ticks is None else str(ticks),
@@ -1146,6 +1177,8 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
         prompt_sha256=prompt_hash,
         started_at_utc=started, finished_at_utc=finished,
         grok_called_at_utc=started,
+        grok_truncated=truncated,
+        grok_incomplete_reason=incomplete_reason,
         x_search_calls=_detail_count(usage, "x_search_calls"),
         web_search_calls=_detail_count(usage, "web_search_calls"),
         citation_count=_citation_count(resp),
