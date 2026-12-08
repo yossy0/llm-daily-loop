@@ -19,7 +19,7 @@ import llm_daily_loop as loop
 
 ET = loop.ET
 ROOT = Path(os.environ["VERIFY_BRANCH_ROOT"])
-MAIN_SHA = "1ce4e51da177b0c7b989274094ecadb97bf38319"
+MAIN_SHA = "c02fa9d75e1433c84f755b569b9d506f70f2a398"
 OLD_HEAD = "31381bbff8381b7e616713993f62b57635b33900"
 PRIOR_HEADER = (
     "recorded_at_utc,session_date,strategy_tag,status,reason,cost_in_usd_ticks,"
@@ -592,7 +592,7 @@ def test_cost_cap_near_twenty(monkeypatch, tmp_path):
 
 def _load_main():
     import importlib.util
-    dest = Path("/tmp/llm_daily_loop_main_1ce4e51.py")
+    dest = Path(f"/tmp/llm_daily_loop_main_{MAIN_SHA[:8]}.py")
     if not dest.exists() or dest.stat().st_size == 0:
         dest.write_bytes(subprocess.check_output(
             ["git", "show", f"{MAIN_SHA}:llm_daily_loop.py"], cwd=ROOT,
@@ -649,60 +649,108 @@ def _run_main_claude(monkeypatch, tmp_path, when, payload, tickers):
     rows = []
     if log_path.exists():
         with log_path.open(newline="", encoding="utf-8") as fh:
-            rows = [r for r in csv.DictReader(fh) if r.get("strategy_tag", "llm_catalyst") == "llm_catalyst"]
-    keep = ("pred_id", "ticker", "horizon", "lean", "score", "direction", "strategy_tag", "status")
-    slim = [{k: r.get(k, "") for k in keep} for r in rows]
-    return {"rows": slim, "code": code, "stdout": buf.getvalue()}
+            rows = list(csv.DictReader(fh))
+    rows.sort(key=lambda r: r.get("pred_id", ""))
+    return {"rows": rows, "code": code, "stdout": buf.getvalue()}
+
+
+def _claude_rows(rows):
+    kept = [r for r in rows if r.get("strategy_tag") == "llm_catalyst"]
+    kept.sort(key=lambda r: r.get("pred_id", ""))
+    return kept
 
 
 @pytest.mark.parametrize("name,second", [
     ("ticker-null", {"ticker": None, "lean": "up", "score": 0.8, "direction": "up"}),
     ("ticker-missing", {"lean": "up", "score": 0.8, "direction": "up"}),
     ("score-list", {"ticker": "AMD", "lean": "up", "score": [0.8], "direction": "up"}),
-    ("ticker-off-list", {"ticker": "NOTONLIST", "lean": "up", "score": 0.8, "direction": "up"}),
 ])
 def test_claude_arm_matches_main_on_mixed_elements(monkeypatch, tmp_path, name, second):
     when = dt.datetime(2026, 12, 23, 8, 0, tzinfo=ET)
     payload = json.dumps([_item("NVDA"), second], ensure_ascii=False)
     tickers = ("NVDA", "AMD")
     head = _run(
-        monkeypatch, tmp_path, when=when, texts=[payload], key="", tickers=tickers,
+        monkeypatch, tmp_path, when=when, texts=[payload],
+        grok=[_grok(payload, status="completed")], tickers=tickers,
     )
     main_out = _run_main_claude(monkeypatch, tmp_path, when, payload, tickers)
-    head_rows = [
-        {k: r.get(k, "") for k in ("pred_id", "ticker", "horizon", "lean", "score", "direction", "strategy_tag", "status")}
-        for r in head["rows"] if r["strategy_tag"] == "llm_catalyst"
-    ]
-    assert head["code"] == main_out["code"], (name, head["code"], main_out["code"], head["stdout"], main_out["stdout"])
-    assert len(head_rows) == len(main_out["rows"]), (name, head_rows, main_out["rows"])
+    head_rows = _claude_rows(head["rows"])
+    assert head["code"] == main_out["code"], (name, head["code"], main_out["code"], head["stdout"])
     assert head_rows == main_out["rows"], (name, head_rows, main_out["rows"])
+    assert _arm(head["rows"], "grok_catalyst") == []
+    assert _one(head["runs"], "grok_catalyst")["status"] == "error"
+
+
+@pytest.mark.parametrize("name,second", [
+    ("ticker-list", {"ticker": ["AMD"], "lean": "up", "score": 0.8, "direction": "up"}),
+    ("ticker-dict", {"ticker": {"a": 1}, "lean": "up", "score": 0.8, "direction": "up"}),
+    ("junk", "junk"),
+])
+def test_claude_skips_unusable_elements_and_grok_errors(monkeypatch, tmp_path, name, second):
+    when = dt.datetime(2026, 12, 23, 8, 0, tzinfo=ET)
+    payload = json.dumps([_item("NVDA"), second], ensure_ascii=False)
+    out = _run(
+        monkeypatch, tmp_path, when=when, texts=[payload],
+        grok=[_grok(payload, status="completed")], tickers=("NVDA", "AMD"),
+    )
+    claude = _claude_rows(out["rows"])
+    assert out["code"] == 0, (name, out["code"], out["stdout"])
+    assert [r["ticker"] for r in claude] == ["NVDA", "NVDA"], (name, claude)
+    assert {r["horizon"] for r in claude} == {"1d", "3d"}
+    assert _arm(out["rows"], "grok_catalyst") == []
+    assert _one(out["runs"], "grok_catalyst")["status"] == "error"
 
 
 def test_spaced_started_at_must_not_call_grok(monkeypatch, tmp_path):
-    """ticks=199500000000。started_at_utc の先頭空白を startswith が落とさないなら、呼ばれた時点で FAIL。"""
+    """当月の 199500000000 は先頭の空白・タブを除いて上限に入れる。前月と旧ヘッダーは別。"""
     when = dt.datetime(2026, 12, 23, 8, 0, tzinfo=ET)
-    text = _ledger(
-        loop.RUN_COLS,
-        strategy_tag="grok_catalyst",
-        status="ok",
-        cost_in_usd_ticks="199500000000",
-        estimate_counts="no",
-        started_at_utc=" 2026-12-01T00:00:00Z",
-    )
     payload = json.dumps([_item("NVDA")])
-    out = _run(
-        monkeypatch, tmp_path, when=when, texts=[payload],
-        grok=[_grok(payload, status="completed")], tickers=("NVDA",), runs_text=text,
+
+    def once(runs_text):
+        return _run(
+            monkeypatch, tmp_path, when=when, texts=[payload],
+            grok=[_grok(payload, status="completed")], tickers=("NVDA",), runs_text=runs_text,
+        )
+
+    for label, started in (("space", " 2026-12-01T00:00:00Z"), ("tab", "\t2026-12-01T00:00:00Z")):
+        out = once(_ledger(
+            loop.RUN_COLS, strategy_tag="grok_catalyst", status="ok",
+            cost_in_usd_ticks="199500000000", estimate_counts="no", started_at_utc=started,
+        ))
+        assert out["grok_calls"] == [], (label, out["stdout"])
+
+    prior = once(_ledger(
+        loop.RUN_COLS, strategy_tag="grok_catalyst", status="ok",
+        cost_in_usd_ticks="199500000000", estimate_counts="no",
+        started_at_utc="2026-11-15T00:00:00Z",
+    ))
+    assert prior["grok_calls"], prior["stdout"]
+
+    cols17 = PRIOR_HEADER.split(",")
+    cols18 = cols17 + ["grok_called_at_utc"]
+    for label, cols in (("17", cols17), ("18", cols18)):
+        out = once(_ledger(
+            cols, strategy_tag="grok_catalyst", status="ok",
+            cost_in_usd_ticks="1000", estimate_counts="no",
+            started_at_utc="2026-12-01T00:00:00Z",
+        ))
+        assert out["grok_calls"], (label, out["stdout"])
+
+
+def test_predictions_log_4382_rows_match_main():
+    main_bytes = subprocess.check_output(
+        ["git", "show", f"{MAIN_SHA}:docs/predictions_log.csv"], cwd=ROOT,
     )
-    assert out["grok_calls"] == [], (
-        "先頭空白の started_at_utc を当月に数えていないため Grok を呼んだ。"
-        f" calls={len(out['grok_calls'])} stdout={out['stdout']}"
-    )
+    head_bytes = (ROOT / "docs" / "predictions_log.csv").read_bytes()
+    assert head_bytes == main_bytes
+    text = head_bytes.decode("utf-8-sig")
+    rows = list(csv.DictReader(io.StringIO(text)))
+    assert len(rows) == 4382
 
 
 def test_claude_rows_match_main_and_cols_unchanged(monkeypatch, tmp_path):
     import importlib.util
-    dest = Path("/tmp/llm_daily_loop_main_1ce4e51.py")
+    dest = Path(f"/tmp/llm_daily_loop_main_{MAIN_SHA[:8]}.py")
     if not dest.exists():
         dest.write_bytes(subprocess.check_output(["git", "show", f"{MAIN_SHA}:llm_daily_loop.py"], cwd=ROOT))
     spec = importlib.util.spec_from_file_location("verify_main_loop_pr7", dest)
