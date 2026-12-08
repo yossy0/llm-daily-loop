@@ -11,7 +11,8 @@
     lean が up/down 以外の行はどちらの群にも入れない。
 
 現行 ``analyze`` は return_pct（方向で符号調整済み）だけを見る。
-このファイルの期待値は修正後の定義なので、修正前の main では値の不一致で失敗する。
+さらに、net が数値の up/down が 0 件だとセクション4の前に return する。
+このファイルの期待値は修正後の定義なので、修正前の main では失敗する。
 スキップや xfail にはしない。
 """
 from __future__ import annotations
@@ -101,6 +102,7 @@ def make_row(
     return_pct: float | None,
     *,
     omit_lean: bool = False,
+    horizon: str = "1d",
 ) -> dict:
     """マスターログ1行。return_pct が None のときは空欄（未採点）。"""
     entry = 100.0
@@ -111,11 +113,15 @@ def make_row(
         confidence = "2"
     else:
         confidence = "1"
-    # direction が up/down の行は net を数値にしておく。
-    # 空だと analyze がセクション4の前に戻る。
+    # direction が up/down の行だけ net_return_pct を数値（+0.00）にする。
+    # 空のままだと analyze は「採点済みトレードなし」でセクション4の前に return し、
+    # クロスセクションの数値が出力されない。ケース1〜3と欠損 lean は、その数値を
+    # 見るために早期 return を避けている。+0.00 自体はスプレッド計算に使わない。
+    # 全行 flat で net も return_pct も空の経路は
+    # test_crosssection_all_flat_raw_only が別に検証する。
     traded = direction in ("up", "down")
     row = {
-        "pred_id": f"{session_date}-{ticker}-1d",
+        "pred_id": f"{session_date}-{ticker}-{horizon}",
         "predict_date_jst": f"{session_date} 08:00",
         "session_date": session_date,
         "market": "US",
@@ -128,7 +134,7 @@ def make_row(
         "entry_ref": "session_open",
         "target_pct": "+1.2",
         "stop_pct": "-0.8",
-        "horizon": "1d",
+        "horizon": horizon,
         "confidence": confidence,
         "catalyst_type": "synthetic",
         "regime": "",
@@ -453,10 +459,62 @@ def test_crosssection_tstat_with_known_dispersion():
         _assert_match(got, detail, spread=exp, n=1, plus=1)
 
 
-def test_missing_lean_is_not_scored_as_up():
-    """欠損 lean を up 群に混ぜない。混ぜると +50% の行でスプレッドが +2% からずれる。
+def _rows_all_flat_raw_only() -> list[dict]:
+    """全行 direction=flat。return_pct と net_return_pct は空。raw だけ埋める。
 
-    予測生成側が欠損 lean を \"up\" で埋める処理はここでは実行しない。
+    本番の 3d 行は direction=flat のまま return_pct も net も空欄になる。
+    horizon は 3d。score は 0.60 未満。
+    """
+    rows = []
+    for day in DAYS:
+        for ticker, lean, raw in (("UPF", "up", 1.0), ("DNF", "down", -1.0)):
+            row = make_row(
+                day, ticker, lean, "flat", 0.45, raw, None, horizon="3d",
+            )
+            row["status"] = "open"
+            row["actual_open"] = ""
+            row["actual_close"] = ""
+            row["return_pct"] = ""
+            row["net_return_pct"] = ""
+            row["hit"] = ""
+            row["exit_reason"] = ""
+            rows.append(row)
+    return rows
+
+
+def test_crosssection_all_flat_raw_only():
+    """全行 flat でも raw_return_pct からスプレッド +2% が出ること。
+
+    analyze_predlog.main を通す。net が数値の up/down が無いので、
+    現行はセクション4の前に return し、クロスセクション行は出ない。
+    """
+    rows = _rows_all_flat_raw_only()
+    assert {row["session_date"] for row in rows} == set(DAYS)
+    assert {row["direction"] for row in rows} == {"flat"}
+    assert all(row["return_pct"] == "" for row in rows)
+    assert all(row["net_return_pct"] == "" for row in rows)
+    assert all(row["raw_return_pct"] for row in rows)
+    assert all(row["horizon"] == "3d" for row in rows)
+    assert all(float(row["score"]) < SCORE_FLAT_BELOW for row in rows)
+    _assert_raw_and_score(rows, up_raw=1.0, down_raw=-1.0)
+    for day in DAYS:
+        leans = {row["lean"] for row in rows if row["session_date"] == day}
+        assert leans == {"up", "down"}
+
+    summary = evaluate_csv(rows)
+    detail = (
+        "全行 direction=flat、return_pct と net_return_pct は空欄、"
+        "raw_return_pct のみ。入口は analyze_predlog.main。"
+    )
+    _assert_match(summary, detail, spread=2.0, n=10, plus=10)
+
+
+def test_missing_lean_is_not_scored_as_up():
+    """欠損 lean を up 群に混ぜない退行防止。修正前の analyze でも PASS する。
+
+    混ぜると +50% の行でスプレッドが +2% からずれる。
+    生成側が欠損 lean を \"up\"、欠損 score を 0 にする処理
+    （llm_daily_loop.py の予測書き込み）は対象外。実行しない。
     分析入力に空欄・キー無しが残ったときに採点対象外であることを見る。
     """
     base = _rows_priced_neutral()
