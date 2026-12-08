@@ -142,21 +142,153 @@ def cross_section_spreads(rows):
     return spreads
 
 
+def _session_net_means(rows):
+    """セッションごとの net_return_pct 平均。analyze のセッション集計と同じ抽出。"""
+    bys = defaultdict(list)
+    for r in rows:
+        if r.get("direction") not in ("up", "down"):
+            continue
+        v = num(r.get("net_return_pct"))
+        if v is None:
+            continue
+        bys[r["session_date"]].append(v)
+    return [st.mean(v) for _, v in sorted(bys.items())]
+
+
+def _daily_session_mean(rows):
+    bys = defaultdict(list)
+    for r in rows:
+        if r.get("direction") not in ("up", "down"):
+            continue
+        v = num(r.get("net_return_pct"))
+        if v is None:
+            continue
+        bys[r["session_date"]].append(v)
+    return {day: st.mean(v) for day, v in bys.items()}
+
+
+def _daily_cross_section(rows):
+    """日次の long-short スプレッド。cross_section_spreads と同じ定義。"""
+    usable = []
+    for r in rows:
+        if r.get("lean") not in ("up", "down"):
+            continue
+        if num(r.get("score")) is None:
+            continue
+        if num(r.get("raw_return_pct")) is None:
+            continue
+        usable.append(r)
+    out = {}
+    for day, grp in _group(usable, "session_date").items():
+        ups = [num(r["raw_return_pct"]) for r in grp if r["lean"] == "up"]
+        dns = [num(r["raw_return_pct"]) for r in grp if r["lean"] == "down"]
+        if ups and dns:
+            out[day] = st.mean(ups) - st.mean(dns)
+    return out
+
+
+def _fmt_t(values):
+    if not values:
+        return None
+    if len(values) < 2:
+        return 0.0
+    return tstat(values)
+
+
+def arm_difference(rows, horizon, left="llm_catalyst", right="grok_catalyst"):
+    """同日の (right − left)。戻り値は (セッション差のリスト, クロスセクション差のリスト)。
+
+    セッション差は、その日の net_return_pct 平均の差。
+    クロスセクション差は、その日の up群−down群スプレッドの差。
+    両方のアームにその日が無い日は入れない。
+    """
+    def take(tag):
+        return [r for r in rows if (r.get("strategy_tag") or "") == tag and r.get("horizon") == horizon]
+
+    left_rows, right_rows = take(left), take(right)
+    left_s, right_s = _daily_session_mean(left_rows), _daily_session_mean(right_rows)
+    days = sorted(set(left_s) & set(right_s))
+    session_diffs = [right_s[d] - left_s[d] for d in days]
+    left_c, right_c = _daily_cross_section(left_rows), _daily_cross_section(right_rows)
+    cdays = sorted(set(left_c) & set(right_c))
+    cross_diffs = [right_c[d] - left_c[d] for d in cdays]
+    return session_diffs, cross_diffs
+
+
+def _print_series(role, horizon, name, values):
+    if not values:
+        print(f"   [{role}] horizon={horizon}  {name}: 平均 n/a  t=n/a  (n=0日)")
+        return
+    t_v = _fmt_t(values)
+    t_s = "n/a" if t_v is None else f"{t_v:+.2f}"
+    print(f"   [{role}] horizon={horizon}  {name}: 平均 {st.mean(values):+.3f}%  t={t_s}  (n={len(values)}日)")
+
+
+def print_fixed_primary(rows, strategy_tag=None):
+    """主検定は 1d のセッションt とクロスセクション。3d は参考。高い方は採らない。"""
+    scope = f"strategy_tag={strategy_tag} " if strategy_tag else ""
+    print("\n" + "=" * 70)
+    print(f"■ 主検定は {scope}horizon=1d のセッションt とクロスセクションに固定")
+    print("  3d は参考値。t値や付加価値の高い方は採用しない。")
+    print("  判定の目安（|t|>2、独立30セッション、往復0.5%＋利益25%課税）は変えていない。")
+    print("=" * 70)
+    for horizon, role in (("1d", "主検定"), ("3d", "参考")):
+        sub = [r for r in rows if r.get("horizon") == horizon]
+        _print_series(role, horizon, "セッションt", _session_net_means(sub))
+        _print_series(role, horizon, "クロスセクションt", cross_section_spreads(sub))
+
+
+def print_arm_diff(rows):
+    print("\n" + "=" * 70)
+    print("■ アーム差（grok_catalyst − llm_catalyst）")
+    print("  主検定は horizon=1d の日次差の t。3d は参考。")
+    print("=" * 70)
+    for horizon, role in (("1d", "主検定"), ("3d", "参考")):
+        session_diffs, cross_diffs = arm_difference(rows, horizon)
+        _print_series(role, horizon, "セッション平均の差", session_diffs)
+        _print_series(role, horizon, "クロスセクション差", cross_diffs)
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "predictions_log.csv"
     with open(path, encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     print(f"読込: {path}  ({len(rows)} 行)")
 
-    horizons = sorted({r.get('horizon', '') for r in rows if r.get('horizon')})
+    tags = sorted({(r.get("strategy_tag") or "") for r in rows})
+    horizons = sorted({r.get("horizon", "") for r in rows if r.get("horizon")})
+    multi = len(tags) > 1
+    groups = tags or [""]
+
+    def subset_for(tag):
+        if not multi:
+            return rows
+        return [r for r in rows if (r.get("strategy_tag") or "") == tag]
+
+    def label(horizon, tag):
+        base = f"horizon = {horizon}"
+        if multi:
+            return f"{base} | strategy_tag = {tag}"
+        return base
+
     if len(horizons) > 1:
-        for h in horizons:
-            analyze([r for r in rows if r.get('horizon') == h], f"horizon = {h}")
-        print("\n" + "=" * 70)
-        print("■ 1日 vs 3日 の比較 → セッション単位のt値と付加価値が高い方を採用")
-        print("=" * 70)
+        for tag in groups:
+            subset = subset_for(tag)
+            for h in horizons:
+                analyze([r for r in subset if r.get("horizon") == h], label(h, tag))
+        if multi and {"grok_catalyst", "llm_catalyst"} <= set(tags):
+            print_arm_diff(rows)
+        if multi:
+            for tag in groups:
+                print_fixed_primary(subset_for(tag), strategy_tag=tag or None)
+        else:
+            print_fixed_primary(rows)
     else:
-        analyze(rows, f"horizon = {horizons[0] if horizons else '(単一)'}")
+        horizon_name = horizons[0] if horizons else "(単一)"
+        for tag in groups:
+            analyze(subset_for(tag), label(horizon_name, tag))
+        if multi and {"grok_catalyst", "llm_catalyst"} <= set(tags):
+            print_arm_diff(rows)
 
 
 if __name__ == "__main__":
