@@ -38,6 +38,59 @@ def tstat(v):
     return st.mean(v) / (sd / math.sqrt(len(v))) if sd else 0.0
 
 
+# 表示用。tstat() は判定用に 0.0 を返すままにして、こちらは計算できないとき None。
+# 標本標準偏差が 1e-12 未満（0 を含む）は、丸め誤差で t が巨大になるため計算しない。
+TSTAT_SD_MIN = 1e-12
+
+
+def tstat_or_none(v):
+    """n<2 または sd < 1e-12 のときは None。それ以外は tstat と同じ比。"""
+    if len(v) < 2:
+        return None
+    sd = st.stdev(v)
+    if sd < TSTAT_SD_MIN:
+        return None
+    return st.mean(v) / (sd / math.sqrt(len(v)))
+
+
+def format_t(v):
+    """表示用。計算できない t は空欄ではなく『計算不能』と書く。"""
+    t_v = tstat_or_none(v)
+    if t_v is None:
+        return "（計算不能）"
+    return f"{t_v:+.2f}"
+
+
+def dedupe_rows(rows):
+    """同一 (strategy_tag, pred_id) は最初の1行だけ。CSV は書き換えない。
+
+    pred_id が空の行は同一とみなさない。識別子が無い行を1行に潰すと、
+    合成フィクスチャの別観測まで消える。
+    """
+    seen = set()
+    kept = []
+    dropped = 0
+    for r in rows:
+        pid = str(r.get("pred_id") or "").strip()
+        if not pid:
+            kept.append(r)
+            continue
+        key = (r.get("strategy_tag") or "", pid)
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        kept.append(r)
+    return kept, dropped
+
+
+def warn_duplicates(dropped):
+    if not dropped:
+        return
+    print(f"⚠ 重複行を除外: {dropped} 件"
+          f"（同一 strategy_tag と pred_id は最初の1行だけを集計。CSVは書き換えていない）")
+
+
 def _print_cross_section(rows):
     print(f"\n■ 4. ★クロスセクション検定（市場ベータを設計上ゼロにする）")
     print("   使用列: raw_return_pct（方向で符号を変えない生リターン。flat を含む）")
@@ -54,6 +107,8 @@ def _print_cross_section(rows):
 
 
 def analyze(rows, label):
+    rows, dropped = dedupe_rows(rows)
+    warn_duplicates(dropped)
     tr = [r for r in rows if r.get('direction') in ('up', 'down')
           and num(r.get('net_return_pct')) is not None]
     if not tr:
@@ -77,7 +132,7 @@ def analyze(rows, label):
     print(f"■ 1. トレード単位 (n={len(tr)})   ※過大評価になりがち")
     print(f"   方向的中率      : {sum(hit)/len(tr):.1%}    [機械的ベースライン 50.4%]")
     print(f"   コスト後プラス率: {sum(1 for x in net if x>0)/len(net):.1%}")
-    print(f"   純益(コスト後)  : 平均 {st.mean(net):+.3f}%   t={tstat(net):+.2f}")
+    print(f"   純益(コスト後)  : 平均 {st.mean(net):+.3f}%   t={format_t(net)}")
 
     # 2) セッション単位（クラスタ頑健）
     bys = defaultdict(list)
@@ -85,7 +140,7 @@ def analyze(rows, label):
         bys[r['session_date']].append(num(r['net_return_pct']))
     sm = [st.mean(v) for _, v in sorted(bys.items())]
     print(f"\n■ 2. ★セッション単位 (n={len(sm)}日)   ※同日の相関を補正した“本当の”標本")
-    print(f"   セッション平均の平均: {st.mean(sm):+.3f}%   t={tstat(sm):+.2f}   (|t|>2 が目安)")
+    print(f"   セッション平均の平均: {st.mean(sm):+.3f}%   t={format_t(sm)}   (|t|>2 が目安)")
     print(f"   プラスのセッション  : {sum(1 for x in sm if x>0)}/{len(sm)}")
     if len(sm) < 30:
         print(f"   ⚠ 独立セッションが {len(sm)} 日しかない。判定には30日以上必要。")
@@ -188,20 +243,20 @@ def _daily_cross_section(rows):
 
 
 def _fmt_t(values):
-    if not values:
-        return None
-    if len(values) < 2:
-        return 0.0
-    return tstat(values)
+    return tstat_or_none(values)
 
 
 def arm_difference(rows, horizon, left="llm_catalyst", right="grok_catalyst"):
     """同日の (right − left)。戻り値は (セッション差のリスト, クロスセクション差のリスト)。
 
+    集計前に、pred_id がある重複行は最初の1行へ落とす。
+
     セッション差は、その日の net_return_pct 平均の差。
     クロスセクション差は、その日の up群−down群スプレッドの差。
     両方のアームにその日が無い日は入れない。
     """
+    rows, _dropped = dedupe_rows(rows)
+
     def take(tag):
         return [r for r in rows if (r.get("strategy_tag") or "") == tag and r.get("horizon") == horizon]
 
@@ -217,15 +272,16 @@ def arm_difference(rows, horizon, left="llm_catalyst", right="grok_catalyst"):
 
 def _print_series(role, horizon, name, values):
     if not values:
-        print(f"   [{role}] horizon={horizon}  {name}: 平均 n/a  t=n/a  (n=0日)")
+        print(f"   [{role}] horizon={horizon}  {name}: 平均 n/a  t={format_t(values)}  (n=0日)")
         return
-    t_v = _fmt_t(values)
-    t_s = "n/a" if t_v is None else f"{t_v:+.2f}"
+    t_s = format_t(values)
     print(f"   [{role}] horizon={horizon}  {name}: 平均 {st.mean(values):+.3f}%  t={t_s}  (n={len(values)}日)")
 
 
 def print_fixed_primary(rows, strategy_tag=None):
     """主検定は 1d のセッションt とクロスセクション。3d は参考。高い方は採らない。"""
+    rows, dropped = dedupe_rows(rows)
+    warn_duplicates(dropped)
     scope = f"strategy_tag={strategy_tag} " if strategy_tag else ""
     print("\n" + "=" * 70)
     print(f"■ 主検定は {scope}horizon=1d のセッションt とクロスセクションに固定")
@@ -239,6 +295,8 @@ def print_fixed_primary(rows, strategy_tag=None):
 
 
 def print_arm_diff(rows):
+    rows, dropped = dedupe_rows(rows)
+    warn_duplicates(dropped)
     print("\n" + "=" * 70)
     print("■ アーム差（grok_catalyst − llm_catalyst）")
     print("  主検定は horizon=1d の日次差の t。3d は参考。")
@@ -254,6 +312,11 @@ def main():
     with open(path, encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     print(f"読込: {path}  ({len(rows)} 行)")
+    rows, dropped = dedupe_rows(rows)
+    if dropped:
+        warn_duplicates(dropped)
+    else:
+        print("⚠ 重複行を除外: 0 件（同一 strategy_tag と pred_id は最初の1行だけを集計。CSVは書き換えていない）")
 
     tags = sorted({(r.get("strategy_tag") or "") for r in rows})
     horizons = sorted({r.get("horizon", "") for r in rows if r.get("horizon")})

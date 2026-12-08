@@ -55,13 +55,32 @@ code{background:#eef1f5;padding:1px 4px;border-radius:4px}
 <script>
 const CONF={3:0.067,2:0.04,1:0};
 const MIN_TRADES=8;
-let DATA=[], CUR="1d", ARM="llm_catalyst", chart=null;
+let DATA=[], CUR="1d", ARM="llm_catalyst", DUP_DROPPED=0, chart=null;
 
 function num(x){if(x==null)return null;const s=String(x).trim().replace('+','');if(!s)return null;const v=parseFloat(s);return isNaN(v)?null:v;}
 function costNet(r){const a=r-0.5;return a>0?a*0.75:a;}
 function mean(a){return a.length?a.reduce((x,y)=>x+y,0)/a.length:0;}
 function sd(a){if(a.length<2)return 0;const m=mean(a);return Math.sqrt(a.reduce((s,x)=>s+(x-m)*(x-m),0)/(a.length-1));}
 function tstat(a){const s=sd(a);return s?mean(a)/(s/Math.sqrt(a.length)):0;}
+// 表示用。tstat は 0 を返すまま。sd < 1e-12 または n<2 は計算しない。
+function tstatOrNone(a){
+  if(!a||a.length<2) return null;
+  const s=sd(a);
+  if(!(s>=1e-12)) return null;
+  return mean(a)/(s/Math.sqrt(a.length));
+}
+function fmtT(a){const t=tstatOrNone(a);return t==null?'計算不能':t.toFixed(2);}
+function dedupeRows(rows){
+  const seen=new Set(); const kept=[]; let dropped=0;
+  rows.forEach(r=>{
+    const pid=String(r.pred_id||'').trim();
+    if(!pid){kept.push(r);return;}
+    const key=(r.strategy_tag||'')+'\0'+pid;
+    if(seen.has(key)){dropped++;return;}
+    seen.add(key); kept.push(r);
+  });
+  return {kept, dropped};
+}
 function pct(x,d=2){return (x>=0?'+':'')+x.toFixed(d)+'%';}
 function cls(x){return x>0?'pos':(x<0?'neg':'');}
 function card(k,v,c,n){return `<div class="card"><div class="k">${k}</div><div class="v ${c||''}">${v}</div>${n?`<div class="n">${n}</div>`:''}</div>`;}
@@ -92,6 +111,7 @@ function render(){
   const dirs=rows.filter(r=>r.direction==='up'||r.direction==='down').length;
   const flats=rows.filter(r=>r.direction==='flat').length;
 
+  h+=`<div class="alert ${DUP_DROPPED?'a-warn':'a-info'}"><b>重複行を除外: ${DUP_DROPPED} 件。</b> 同一 strategy_tag と pred_id は最初の1行だけを集計。CSVは書き換えていない。</div>`;
   h+='<h2>予測の健全性（毎日まず見る）</h2><div class="cards">';
   h+=card('lean 内訳', `${nUp} / ${nDn}`, (nDn===0&&nUp>0)?'neg':'', 'up / down');
   h+=card('賭けた数(directional)', dirs, '', `見送り flat ${flats}`);
@@ -129,13 +149,13 @@ function render(){
   h+=card('方向的中率',(hit.filter(Boolean).length/tr.length*100).toFixed(1)+'%','','baseline 50.4%');
   h+=card('コスト後プラス率',(net.filter(x=>x>0).length/net.length*100).toFixed(1)+'%');
   h+=card('純益(平均)',pct(mean(net)),cls(mean(net)));
-  h+=card('t値',tstat(net).toFixed(2),Math.abs(tstat(net))>2?'pos':'warnc');
+  h+=card('t値',fmtT(net),(()=>{const t=tstatOrNone(net);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})());
   h+='</div>';
 
   h+='<h3>2. ★セッション単位 — 同日の相関を補正した"本当の"標本</h3><div class="cards">';
   h+=card('独立セッション',sm.length,sm.length<30?'warnc':'pos','目標30日');
   h+=card('セッション平均',pct(mean(sm)),cls(mean(sm)));
-  h+=card('t値(セッション)',tstat(sm).toFixed(2),Math.abs(tstat(sm))>2?'pos':'warnc','|t|>2が目安');
+  h+=card('t値(セッション)',fmtT(sm),(()=>{const t=tstatOrNone(sm);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})(),'|t|>2が目安');
   h+=card('プラスの日',`${sm.filter(x=>x>0).length}/${sm.length}`);
   h+='</div>';
   if(sm.length<30) h+=`<div class="alert a-warn">独立セッションが <b>${sm.length}日</b>。判定には <b>30日以上</b> 必要です。それまで結論を出さないこと。</div>`;
@@ -164,7 +184,7 @@ function render(){
   if(spreads.length){
     h+='<div class="cards">';
     h+=card('long-short スプレッド',pct(mean(spreads)),cls(mean(spreads)),'up群 − down群');
-    h+=card('t値',tstat(spreads).toFixed(2),Math.abs(tstat(spreads))>2?'pos':'warnc');
+    h+=card('t値',fmtT(spreads),(()=>{const t=tstatOrNone(spreads);return t==null?'':(Math.abs(t)>2?'pos':'warnc');})());
     h+=card('プラスの日',`${spreads.filter(x=>x>0).length}/${spreads.length}`);
     h+='</div>';
     h+=`<div class="alert ${mean(spreads)>0?'a-ok':'a-warn'}">同じ日の中の差なので相場の上下は相殺済み。${mean(spreads)>0?'○ 銘柄選択に実力の兆候':'× 実力を確認できず'}</div>`;
@@ -243,8 +263,9 @@ function armDiffLine(horizon, role){
   const cs=paired(mapSpread('llm_catalyst', horizon), mapSpread('grok_catalyst', horizon));
   const fmt=vals=>{
     if(!vals.length) return 'n/a (n=0日)';
-    const t=vals.length<2?0:tstat(vals);
-    return `${pct(mean(vals))}　t=${t.toFixed(2)}　(n=${vals.length}日)`;
+    const t=tstatOrNone(vals);
+    const tText=t==null?'計算不能':t.toFixed(2);
+    return `${pct(mean(vals))}　t=${tText}　(n=${vals.length}日)`;
   };
   return `<div class="sub">[${role}] horizon=${horizon}　セッション平均の差 ${fmt(sess)}　クロスセクション差 ${fmt(cs)}</div>`;
 }
@@ -260,7 +281,10 @@ function tabs(){
 }
 
 fetch('./predictions_log.csv?_='+Date.now()).then(r=>r.text()).then(t=>{
-  DATA=parseCSV(t);
+  const parsed=parseCSV(t);
+  const deduped=dedupeRows(parsed);
+  DATA=deduped.kept;
+  DUP_DROPPED=deduped.dropped;
   const present=armList();
   ARM=present.includes('llm_catalyst')?'llm_catalyst':(present[0]||'');
   const sess=[...new Set(DATA.map(r=>r.session_date).filter(Boolean))];
