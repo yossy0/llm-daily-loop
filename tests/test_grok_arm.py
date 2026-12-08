@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import llm_daily_loop as m
 
@@ -831,6 +835,273 @@ class ArmRunTest(unittest.TestCase):
             [r["strategy_tag"] for r in rows if r["strategy_tag"] == "llm_catalyst"],
             ["llm_catalyst", "llm_catalyst"],
         )
+
+
+ROOT = Path(__file__).resolve().parents[1]
+_MAIN_MOD = None
+
+
+def _origin_main_module():
+    """origin/main の llm_daily_loop.py を、今のモジュールとは別に読み込む。"""
+    global _MAIN_MOD
+    if _MAIN_MOD is not None:
+        return _MAIN_MOD
+    raw = subprocess.check_output(["git", "show", "origin/main:llm_daily_loop.py"])
+    path = Path(tempfile.gettempdir()) / "llm_daily_loop_origin_main.py"
+    path.write_bytes(raw)
+    spec = importlib.util.spec_from_file_location("llm_daily_loop_origin_main", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _MAIN_MOD = mod
+    return mod
+
+
+def _run_origin_main(payload, ctx, log_path):
+    mod = _origin_main_module()
+    saved = {
+        name: getattr(mod, name)
+        for name in ("LOG", "WATCH", "dt", "fetch_daily", "fetch_intraday",
+                     "build_context", "predict")
+    }
+    fixed = dt.datetime(2026, 12, 23, 8, 0, tzinfo=m.ET).astimezone(dt.timezone.utc)
+
+    class _DT:
+        class datetime:
+            @staticmethod
+            def now(tz=None):
+                return fixed if tz is None else fixed.astimezone(tz)
+
+        timezone = dt.timezone
+        time = dt.time
+        timedelta = dt.timedelta
+        date = dt.date
+
+    mod.LOG = log_path
+    mod.WATCH = str(ROOT / "watchlist.csv")
+    mod.dt = _DT
+    mod.fetch_daily = lambda tickers: {}
+    mod.fetch_intraday = lambda tickers: {}
+    mod.build_context = lambda pairs, daily: ctx
+    mod.predict = lambda ctx, session, regime_hint="": payload
+    argv = sys.argv
+    sys.argv = ["llm_daily_loop.py"]
+    code = None
+    try:
+        try:
+            mod.main()
+        except SystemExit as e:
+            code = e.code
+    finally:
+        sys.argv = argv
+        for name, value in saved.items():
+            setattr(mod, name, value)
+    return code, mod.read_log(log_path)
+
+
+class ClaudeMatchesMainTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = {}
+        for name in ("fetch_daily", "fetch_intraday", "build_context"):
+            self._saved[name] = getattr(m, name)
+        m.fetch_daily = lambda tickers: {}
+        m.fetch_intraday = lambda tickers: {}
+        names = [t for t, _ in m.load_watchlist()]
+        self.a, self.b = names[0], names[1]
+        base = {"bucket": "semis", "chg_1d": 1.0, "chg_5d": -2.0,
+                "chg_20d": 3.5, "last_close": 100.0, "news": ["headline"]}
+        self.ctx = {self.a: dict(base), self.b: dict(base)}
+        m.build_context = lambda pairs, daily: self.ctx
+        self._anthropic = os.environ.pop("ANTHROPIC_API_KEY", None)
+        self._xai = os.environ.pop("XAI_API_KEY", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = os.path.join(self.tmp.name, "log.csv")
+        self.runs = os.path.join(self.tmp.name, "runs.csv")
+        self.now = dt.datetime(2026, 12, 23, 8, 0, tzinfo=m.ET)
+
+    def tearDown(self):
+        for name, fn in self._saved.items():
+            setattr(m, name, fn)
+        if self._anthropic is None:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+        else:
+            os.environ["ANTHROPIC_API_KEY"] = self._anthropic
+        if self._xai is None:
+            os.environ.pop("XAI_API_KEY", None)
+        else:
+            os.environ["XAI_API_KEY"] = self._xai
+        self.tmp.cleanup()
+
+    def pred(self, **kw):
+        base = {
+            "ticker": self.a, "lean": "up", "score": 0.72, "direction": "up",
+            "catalyst_type": "earnings", "thesis": "材料",
+        }
+        base.update(kw)
+        return base
+
+    def drive(self, payload):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+
+        def transport(_body, payload=payload):
+            return {
+                "model": "grok-4.7",
+                "status": "completed",
+                "output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": json.dumps(payload)},
+                ]}],
+                "usage": {"cost_in_usd_ticks": 3},
+            }
+
+        buf = io.StringIO()
+        code = None
+        with redirect_stdout(buf):
+            try:
+                m.main(
+                    now=self.now, clock=lambda: self.now,
+                    anthropic_client=_Client(payload), xai_transport=transport,
+                    log_path=self.log, runs_path=self.runs,
+                )
+            except SystemExit as e:
+                code = e.code
+        return code, buf.getvalue(), m.read_log(self.log), m.read_runs(self.runs)
+
+    def test_three_cases_match_main_rows_and_exit(self):
+        other = {
+            "ticker": None, "lean": "up", "score": 0.80, "direction": "up",
+            "catalyst_type": "earnings", "thesis": "別",
+        }
+        missing = dict(other)
+        del missing["ticker"]
+        listed = self.pred(ticker=self.b, score=[0.2, 0.3])
+        cases = [
+            [self.pred(), other],
+            [self.pred(), missing],
+            [self.pred(), listed],
+        ]
+        for payload in cases:
+            for path in (self.log, self.runs):
+                if os.path.exists(path):
+                    os.remove(path)
+            code, _out, rows, runs = self.drive(payload)
+            main_log = os.path.join(self.tmp.name, "main.csv")
+            if os.path.exists(main_log):
+                os.remove(main_log)
+            main_code, main_rows = _run_origin_main(payload, self.ctx, main_log)
+            claude = [r for r in rows if r["strategy_tag"] == "llm_catalyst"]
+            self.assertEqual(code, main_code, payload)
+            self.assertEqual(claude, main_rows, payload)
+            grok_rows = [r for r in rows if r["strategy_tag"] == "grok_catalyst"]
+            self.assertEqual(grok_rows, [], payload)
+            grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+            self.assertEqual(grok["status"], "error", payload)
+            self.assertEqual(grok["reason"], "TypeError", payload)
+
+    def test_unhashable_ticker_and_non_dict_do_not_crash_claude(self):
+        payloads = [
+            [self.pred(), {"ticker": ["NOPE"], "lean": "up", "score": 0.8, "direction": "up"},
+             self.pred(ticker=self.b)],
+            [self.pred(), {"ticker": {"sym": "NOPE"}, "lean": "up", "score": 0.8, "direction": "up"},
+             self.pred(ticker=self.b)],
+            [self.pred(), "junk", self.pred(ticker=self.b)],
+        ]
+        for payload in payloads:
+            for path in (self.log, self.runs):
+                if os.path.exists(path):
+                    os.remove(path)
+            code, _out, rows, runs = self.drive(payload)
+            self.assertIsNone(code, payload)
+            claude = [r for r in rows if r["strategy_tag"] == "llm_catalyst"]
+            self.assertEqual([r["ticker"] for r in claude], [self.a, self.a, self.b, self.b], payload)
+            self.assertEqual(claude[0]["score"], "0.72", payload)
+            self.assertFalse(any(r["strategy_tag"] == "grok_catalyst" for r in rows), payload)
+            grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+            self.assertEqual(grok["status"], "error", payload)
+            self.assertEqual(grok["reason"], "TypeError", payload)
+
+
+class LedgerWhitespaceTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = {}
+        for name in ("fetch_daily", "fetch_intraday", "build_context"):
+            self._saved[name] = getattr(m, name)
+        m.fetch_daily = lambda tickers: {}
+        m.fetch_intraday = lambda tickers: {}
+        ticker, bucket = m.load_watchlist()[0]
+        self.ticker = ticker
+
+        def ctx(pairs, daily):
+            return {ticker: {
+                "bucket": bucket, "chg_1d": 1.0, "chg_5d": -2.0,
+                "chg_20d": 3.5, "last_close": 100.0, "news": ["headline"],
+            }}
+
+        m.build_context = ctx
+        self._xai = os.environ.pop("XAI_API_KEY", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = os.path.join(self.tmp.name, "log.csv")
+        self.runs = os.path.join(self.tmp.name, "runs.csv")
+        self.now = dt.datetime(2026, 12, 23, 8, 0, tzinfo=m.ET)
+
+    def tearDown(self):
+        for name, fn in self._saved.items():
+            setattr(m, name, fn)
+        if self._xai is None:
+            os.environ.pop("XAI_API_KEY", None)
+        else:
+            os.environ["XAI_API_KEY"] = self._xai
+        self.tmp.cleanup()
+
+    def _drive(self, started_at):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        header = (
+            "recorded_at_utc,session_date,strategy_tag,status,reason,"
+            "cost_in_usd_ticks,estimated_cost_usd,estimate_counts,"
+            "model_requested,model_returned,prompt_sha256,started_at_utc,"
+            "finished_at_utc,tools_specified,x_search_calls,web_search_calls,citation_count"
+        )
+        with open(self.runs, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=header.split(","))
+            w.writeheader()
+            w.writerow({
+                "strategy_tag": "grok_catalyst",
+                "cost_in_usd_ticks": "199500000000",
+                "started_at_utc": started_at,
+                "estimate_counts": "no",
+            })
+        called = {"n": 0}
+
+        def transport(_body):
+            called["n"] += 1
+            return {
+                "model": "grok-4.7", "status": "completed",
+                "output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": json.dumps([{
+                        "ticker": self.ticker, "lean": "up", "score": 0.72,
+                        "direction": "up", "catalyst_type": "earnings", "thesis": "材料",
+                    }])},
+                ]}],
+                "usage": {"cost_in_usd_ticks": 3},
+            }
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            m.main(
+                now=self.now, clock=lambda: self.now,
+                anthropic_client=_Client([]), xai_transport=transport,
+                log_path=self.log, runs_path=self.runs,
+            )
+        return called["n"], buf.getvalue()
+
+    def test_padded_current_month_counts_and_previous_month_does_not(self):
+        calls, out = self._drive(" \t2026-12-01T00:00:00Z\t ")
+        self.assertEqual(calls, 0)
+        self.assertIn("当月累計", out)
+        self.assertNotIn("費用記録が読めない", out)
+        for path in (self.log, self.runs):
+            os.remove(path)
+        calls, out = self._drive("\t2026-11-30T23:59:59Z ")
+        self.assertEqual(calls, 1, out)
+        self.assertNotIn("当月累計", out)
 
 
 if __name__ == "__main__":

@@ -345,9 +345,9 @@ def grok_pred_id(session, ticker, horizon):
 
 
 def _prediction_element_ok(p):
-    """行を作ってよい要素か。例外は不正。文字列の ticker 以外は不正。
+    """Grok の事前検証。例外は不正。文字列の ticker 以外は不正。
 
-    文字列 ticker が ctx に無いだけなら、呼び出し側が従来どおり飛ばす。
+    文字列 ticker が ctx に無いだけは不正にしない。共通処理が従来どおり飛ばす。
     """
     try:
         if not isinstance(p, dict):
@@ -366,26 +366,35 @@ def _prediction_element_ok(p):
         return False
 
 
+def grok_predictions_ok(preds):
+    """Grok 専用。1件でも不正なら False。共通の行作成の前にだけ使う。"""
+    if not isinstance(preds, list):
+        return False
+    try:
+        return all(_prediction_element_ok(p) for p in preds)
+    except Exception:
+        return False
+
+
 def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_of,
                     strategy_tag, model_note, pred_id_for):
-    """正規化済みの予測を 1d / 3d の2行にする。既存の identity があれば足さない。
+    """両アーム共通。予測を 1d / 3d の2行にする。既存の identity があれば足さない。
 
-    全要素を検証してから、通ったときだけ一括で足す。1件でも不正なら1行も足さない。
+    dict でない要素と、文字列でない ticker はその要素だけ飛ばす。
+    銘柄リストに無い文字列 ticker も飛ばし、件数だけを stdout に出す。
     """
     if not isinstance(preds, list):
         raise TypeError("予測JSONが配列ではない")
-    try:
-        valid = all(_prediction_element_ok(p) for p in preds)
-    except Exception:
-        valid = False
-    if not valid:
-        raise TypeError("予測JSONの要素が不正")
     pending = []
     new_ids = []
     new_keys = []
     skipped = 0
     for p in preds:
-        t = p["ticker"]
+        if not isinstance(p, dict):
+            continue
+        t = p.get("ticker")
+        if not isinstance(t, str):
+            continue
         if t not in ctx:
             skipped += 1
             continue
@@ -648,7 +657,8 @@ def month_spent_usd(run_rows, month):
         if not isinstance(r, dict):
             raise CostLedgerError("row")
         ticks = _nonneg_int_token(r.get("cost_in_usd_ticks"))
-        if ticks is not None and not _started_at_readable(r.get("started_at_utc")):
+        started_at = parse_started_at_utc(r.get("started_at_utc"))
+        if ticks is not None and started_at is None:
             raise CostLedgerError("started_at")
         est_flag = (r.get("estimate_counts") or "").strip()
         est_raw = (r.get("estimated_cost_usd") or "").strip()
@@ -661,8 +671,7 @@ def month_spent_usd(run_rows, month):
                 raise CostLedgerError("estimate")
         elif est_raw and ticks is None and est_flag not in ("", "no", "yes"):
             raise CostLedgerError("estimate")
-        started = r.get("started_at_utc") or ""
-        if not started.startswith(month):
+        if started_at is None or started_at.strftime("%Y-%m") != month:
             # 当月以外でも、書いてある ticks が壊れていれば台帳全体を信用しない。
             if ticks is None and (r.get("cost_in_usd_ticks") or "").strip():
                 raise CostLedgerError("ticks")
@@ -707,13 +716,23 @@ def grok_status_reason(body):
     return "status=unexpected"
 
 
-def _started_at_readable(raw):
-    text = (raw or "").strip()
+def parse_started_at_utc(raw):
+    """台帳の started_at_utc を1つの datetime にする。先頭末尾の空白とタブは除く。
+
+    検証と当月判定は、この戻り値だけを使う。読めなければ None。
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
     try:
         parsed = dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
-    except (TypeError, ValueError):
-        return False
-    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == text
+    except ValueError:
+        return None
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != text:
+        return None
+    return parsed.replace(tzinfo=dt.timezone.utc)
 
 
 def guard_skip_reason(et, weekday, before_open, already):
@@ -1238,7 +1257,9 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
 
     before = len(rows)
     row_err = None
-    if parse_err is None:
+    if parse_err is None and not grok_predictions_ok(preds):
+        row_err = "TypeError"
+    elif parse_err is None:
         try:
             append_arm_rows(
                 rows, seen, seen_keys, preds, ctx,
