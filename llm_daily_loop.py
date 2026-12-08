@@ -358,6 +358,21 @@ def is_nyse_session(session_date):
     return session_date not in set().union(*(nyse_full_holidays(y) for y in years))
 
 
+def prediction_allowed(et, session, daily):
+    """新規予測を作るか。
+
+    平日・寄り付き前・当日足なし、に加えて NYSE 終日休場は作らない。
+    休場の平日だけを追加で止める。立会日の三条件は元のまま。
+    already は確定足で絞る前の daily（取得した足の index）を使う。
+    戻り値は (allowed, weekday, before_open, already)。
+    """
+    weekday = et.weekday() < 5
+    before_open = et.time() < dt.time(9, 30)
+    already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
+    allowed = weekday and before_open and not already and is_nyse_session(et.date())
+    return allowed, weekday, before_open, already
+
+
 def session_bar_confirmed(session_date, now_et):
     """raw_return_pct に使ってよい足か。
 
@@ -569,16 +584,14 @@ def main():
     n_scored = score_rows(rows, daily, intraday, now_et=et)
     n_raw = sum(1 for r in rows if str(r.get("raw_return_pct", "")).strip()) - raw_before
 
-    # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし）──
+    # ── 予測（平日 かつ 寄り付き前 かつ 当日足なし かつ NYSE 立会日）──
     n_new = 0
-    weekday = et.weekday() < 5
-    before_open = et.time() < dt.time(9, 30)
-    # 後知恵バイアス防止: そのセッションの足が既に存在するなら予測しない
-    already = any(session in [d.isoformat() for d in df.index] for df in daily.values())
+    # already は prediction_allowed 内で、確定足に絞る前の daily を見る。
+    allowed, weekday, before_open, already = prediction_allowed(et, session, daily)
 
     predict_error = None
     try:
-        if weekday and before_open and not already:
+        if allowed:
             ctx = build_context(wl, daily)
             try:
                 preds = predict(ctx, session)
