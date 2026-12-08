@@ -1,6 +1,7 @@
 """Grok アームの並走。ネットワークも本物の鍵も使わない。"""
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import io
 import json
@@ -567,41 +568,198 @@ class ArmRunTest(unittest.TestCase):
         body.update(extra)
         return body
 
-    def test_incomplete_max_output_tokens_is_recorded_without_changing_status(self):
+    def test_rows_only_for_completed_or_missing_status(self):
         os.environ["XAI_API_KEY"] = "unit-test-key"
+        cases = [
+            ({"status": "completed"}, True, "ok", "false", ""),
+            ({}, True, "ok", "", ""),
+            ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+             False, "error", "true", "status=incomplete"),
+            ({"status": "failed"}, False, "error", "", "status=failed"),
+            ({"status": "cancelled"}, False, "error", "", "status=cancelled"),
+            ({"status": "in_progress"}, False, "error", "", "status=in_progress"),
+            ({"status": "weird"}, False, "error", "", "status=unexpected"),
+        ]
+        for extra, makes_rows, status, truncated, reason in cases:
+            for path in (self.log, self.runs):
+                if os.path.exists(path):
+                    os.remove(path)
+
+            def transport(_body, extra=extra):
+                return self._grok_body(json.dumps([self.pred()]), **extra)
+
+            code, out, rows, runs = self.drive(_Client([self.pred()]), transport)
+            self.assertIsNone(code, extra)
+            grok_rows = [r for r in rows if r["strategy_tag"] == "grok_catalyst"]
+            self.assertEqual(len(grok_rows) == 2, makes_rows, extra)
+            grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+            self.assertEqual(grok["status"], status, extra)
+            self.assertEqual(grok["grok_truncated"], truncated, extra)
+            self.assertEqual(grok["reason"], reason, extra)
+            self.assertNotIn("weird", out)
+            self.assertNotIn("weird", grok["reason"])
+            if extra.get("status") == "incomplete":
+                self.assertEqual(grok["grok_incomplete_reason"], "max_output_tokens")
+
+    def test_bad_ticker_types_write_no_grok_rows(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        good = {
+            "ticker": "NVDA", "lean": "up", "score": 0.72, "direction": "up",
+            "catalyst_type": "earnings", "thesis": "材料",
+        }
+        amd = dict(good, ticker="AMD")
+        payloads = [
+            [good, {"ticker": ["AMD"], "lean": "up", "score": 0.8, "direction": "up"}, amd],
+            [good, {"ticker": {"sym": "AMD"}, "lean": "up", "score": 0.8, "direction": "up"}, amd],
+            [good, {"ticker": 1, "lean": "up", "score": 0.8, "direction": "up"}, amd],
+            [good, {"ticker": None, "lean": "up", "score": 0.8, "direction": "up"}, amd],
+        ]
+        saved = m.build_context
+
+        def ctx(pairs, daily):
+            base = {"bucket": "semis", "chg_1d": 1.0, "chg_5d": -2.0,
+                    "chg_20d": 3.5, "last_close": 100.0, "news": ["headline"]}
+            return {"NVDA": dict(base), "AMD": dict(base)}
+
+        m.build_context = ctx
+        try:
+            for payload in payloads:
+                for path in (self.log, self.runs):
+                    if os.path.exists(path):
+                        os.remove(path)
+
+                def transport(_body, payload=payload):
+                    return self._grok_body(json.dumps(payload))
+
+                code, out, rows, runs = self.drive(_Client([good]), transport)
+                self.assertIsNone(code)
+                self.assertFalse(any(r["strategy_tag"] == "grok_catalyst" for r in rows), payload)
+                self.assertEqual(
+                    [r["ticker"] for r in rows],
+                    ["NVDA", "NVDA"],
+                )
+                grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
+                self.assertEqual(grok["status"], "error")
+                self.assertEqual(grok["reason"], "TypeError")
+                self.assertNotIn("AMD", grok["reason"])
+                self.assertNotIn("unhashable", out)
+        finally:
+            m.build_context = saved
+
+    def test_valid_claude_rows_keep_previous_fields(self):
+        code, _out, rows, _runs = self.drive(_Client([
+            self.pred(),
+            self.pred(ticker="ZZZZ"),
+        ]))
+        self.assertIsNone(code)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["pred_id"], f"2026-12-23-{self.ticker}-1d")
+        self.assertEqual(rows[0]["strategy_tag"], "llm_catalyst")
+        self.assertEqual(rows[0]["lean"], "up")
+        self.assertEqual(rows[0]["score"], "0.72")
+        self.assertEqual(rows[0]["direction"], "up")
+        self.assertEqual(rows[0]["thesis"], "材料")
+        self.assertEqual(rows[0]["notes"], f"model={m.MODEL}")
+        self.assertEqual(rows[1]["horizon"], "3d")
+        self.assertEqual(rows[1]["direction"], "flat")
+        self.assertEqual(rows[1]["score"], "0.72")
+
+    def test_disallowed_incomplete_reason_does_not_break_the_csv(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        noisy = ("行\n" * 2500)
+        self.assertGreaterEqual(len(noisy), 5000)
 
         def transport(_body):
             return self._grok_body(
                 json.dumps([self.pred()]),
                 status="incomplete",
-                incomplete_details={"reason": "max_output_tokens"},
+                incomplete_details={"reason": noisy},
             )
 
-        code, _out, rows, runs = self.drive(_Client([self.pred()]), transport)
-        self.assertIsNone(code)
-        self.assertEqual(len([r for r in rows if r["strategy_tag"] == "grok_catalyst"]), 2)
-        grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
-        self.assertEqual(grok["status"], "ok")
-        self.assertEqual(grok["grok_truncated"], "true")
-        self.assertEqual(grok["grok_incomplete_reason"], "max_output_tokens")
-
-        os.remove(self.log)
-        os.remove(self.runs)
-
-        def truncated(_body):
-            return self._grok_body(
-                "[{\"ticker\":",
-                status="incomplete",
-                incomplete_details={"reason": "max_output_tokens"},
-            )
-
-        code, _out, rows, runs = self.drive(_Client([self.pred()]), truncated)
+        code, out, rows, runs = self.drive(_Client([self.pred()]), transport)
         self.assertIsNone(code)
         self.assertFalse(any(r["strategy_tag"] == "grok_catalyst" for r in rows))
         grok = [r for r in runs if r["strategy_tag"] == "grok_catalyst"][0]
         self.assertEqual(grok["status"], "error")
+        self.assertEqual(grok["reason"], "status=incomplete")
         self.assertEqual(grok["grok_truncated"], "true")
-        self.assertEqual(grok["grok_incomplete_reason"], "max_output_tokens")
+        self.assertEqual(grok["grok_incomplete_reason"], "")
+        with open(self.runs, newline="", encoding="utf-8") as f:
+            parsed = list(csv.reader(f))
+        self.assertEqual(len(parsed), 3)
+        self.assertNotIn(noisy, open(self.runs, encoding="utf-8").read())
+        self.assertNotIn("行\n行", out)
+
+    def test_ticks_without_readable_started_at_stops_only_grok(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        header = (
+            "recorded_at_utc,session_date,strategy_tag,status,reason,"
+            "cost_in_usd_ticks,estimated_cost_usd,estimate_counts,"
+            "model_requested,model_returned,prompt_sha256,started_at_utc,"
+            "finished_at_utc,tools_specified,x_search_calls,web_search_calls,citation_count"
+        )
+        self.assertEqual(len(header.split(",")), 17)
+        with open(self.runs, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=header.split(","))
+            w.writeheader()
+            w.writerow({
+                "strategy_tag": "grok_catalyst",
+                "status": "ok",
+                "cost_in_usd_ticks": "10",
+                "estimate_counts": "no",
+                "started_at_utc": "",
+            })
+        called = {"n": 0}
+
+        def transport(_body):
+            called["n"] += 1
+            return self._grok_body(json.dumps([self.pred()]), status="completed")
+
+        code, out, rows, _runs = self.drive(_Client([self.pred()]), transport)
+        self.assertIsNone(code)
+        self.assertEqual(called["n"], 0)
+        self.assertEqual([r["strategy_tag"] for r in rows], ["llm_catalyst", "llm_catalyst"])
+        self.assertIn("費用記録が読めない", out)
+
+    def test_old_headers_and_empty_ticks_do_not_stop_grok(self):
+        os.environ["XAI_API_KEY"] = "unit-test-key"
+        header17 = (
+            "recorded_at_utc,session_date,strategy_tag,status,reason,"
+            "cost_in_usd_ticks,estimated_cost_usd,estimate_counts,"
+            "model_requested,model_returned,prompt_sha256,started_at_utc,"
+            "finished_at_utc,tools_specified,x_search_calls,web_search_calls,citation_count"
+        )
+        headers = [header17, header17 + ",grok_called_at_utc"]
+        self.assertEqual(len(headers[1].split(",")), 18)
+        for header in headers:
+            for path in (self.log, self.runs):
+                if os.path.exists(path):
+                    os.remove(path)
+            with open(self.runs, "w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=header.split(","))
+                w.writeheader()
+                w.writerow({
+                    "strategy_tag": "grok_catalyst",
+                    "cost_in_usd_ticks": "10",
+                    "started_at_utc": "2026-12-01T00:00:00Z",
+                    "estimate_counts": "no",
+                })
+                w.writerow({
+                    "strategy_tag": "llm_catalyst",
+                    "cost_in_usd_ticks": "",
+                    "started_at_utc": "",
+                    "estimate_counts": "",
+                })
+            called = {"n": 0}
+
+            def transport(_body):
+                called["n"] += 1
+                return self._grok_body(json.dumps([self.pred()]), status="completed")
+
+            code, _out, rows, _runs = self.drive(_Client([self.pred()]), transport)
+            self.assertIsNone(code, header)
+            self.assertEqual(called["n"], 1, header)
+            self.assertEqual(len([r for r in rows if r["strategy_tag"] == "grok_catalyst"]), 2, header)
 
     def test_completed_response_is_not_truncated(self):
         os.environ["XAI_API_KEY"] = "unit-test-key"

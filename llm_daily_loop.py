@@ -344,31 +344,58 @@ def grok_pred_id(session, ticker, horizon):
     return f"{session}-{ticker}-{horizon}-{GROK_STRATEGY}"
 
 
+def _prediction_element_ok(p):
+    """行を作ってよい要素か。例外は不正。文字列の ticker 以外は不正。
+
+    文字列 ticker が ctx に無いだけなら、呼び出し側が従来どおり飛ばす。
+    """
+    try:
+        if not isinstance(p, dict):
+            return False
+        if not isinstance(p.get("ticker"), str):
+            return False
+        for key in ("lean", "direction", "catalyst_type", "thesis"):
+            if key in p and p[key] is not None and not isinstance(p[key], str):
+                return False
+        if "score" in p and p["score"] is not None:
+            score = p["score"]
+            if isinstance(score, bool) or not isinstance(score, (int, float, str)):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_of,
                     strategy_tag, model_note, pred_id_for):
     """正規化済みの予測を 1d / 3d の2行にする。既存の identity があれば足さない。
 
-    要素をすべて見てから行を作る。1件でもオブジェクトでなければ1行も足さない。
+    全要素を検証してから、通ったときだけ一括で足す。1件でも不正なら1行も足さない。
     """
     if not isinstance(preds, list):
-        raise TypeError(f"予測JSONが配列ではない: {type(preds).__name__}")
+        raise TypeError("予測JSONが配列ではない")
+    try:
+        valid = all(_prediction_element_ok(p) for p in preds)
+    except Exception:
+        valid = False
+    if not valid:
+        raise TypeError("予測JSONの要素が不正")
+    pending = []
+    new_ids = []
+    new_keys = []
     for p in preds:
-        if not isinstance(p, dict):
-            raise TypeError("予測JSONの要素がオブジェクトではない")
-    n_new = 0
-    for p in preds:
-        t = p.get("ticker")
+        t = p["ticker"]
         if t not in ctx:
             continue
         fields = normalize_new_prediction(p)
         for h in ("1d", "3d"):
             pid = pred_id_for(session, t, h)
             key = prediction_identity(strategy_tag, session, t, h)
-            if pid in seen or key in seen_keys:
+            if pid in seen or key in seen_keys or pid in new_ids or key in new_keys:
                 continue
             # 3d は「賭け」から外す（測定用に lean/score は残すが direction=flat）
             row_dir = fields["direction"] if h == "1d" else "flat"
-            rows.append({
+            pending.append({
                 "pred_id": pid,
                 "predict_date_jst": now.astimezone(JST).strftime("%Y-%m-%d %H:%M"),
                 "session_date": session, "market": "US", "ticker": t,
@@ -382,10 +409,12 @@ def append_arm_rows(rows, seen, seen_keys, preds, ctx, *, session, now, bucket_o
                 "net_return_pct": "", "hit": "", "exit_reason": "",
                 "notes": f"model={model_note}", "raw_return_pct": "",
             })
-            seen.add(pid)
-            seen_keys.add(key)
-            n_new += 1
-    return n_new
+            new_ids.append(pid)
+            new_keys.append(key)
+    rows.extend(pending)
+    seen.update(new_ids)
+    seen_keys.update(new_keys)
+    return len(pending)
 
 
 def grok_request_body(user_prompt):
@@ -508,6 +537,18 @@ def _detail_count(usage, name):
     return str(v)
 
 
+# Best practices が切れの理由として名前を挙げているのは max_output_tokens だけ。
+# incomplete_details.reason の他の値は、開いた公式ページでは未確認なので空欄にする。
+_INCOMPLETE_REASON_ALLOW = frozenset({"max_output_tokens"})
+# reason 欄に書いてよい status。想定外は status=unexpected。生の文字列は書かない。
+_STATUS_REASON_ALLOW = {
+    "incomplete": "status=incomplete",
+    "failed": "status=failed",
+    "cancelled": "status=cancelled",
+    "in_progress": "status=in_progress",
+}
+
+
 def grok_truncation_fields(body):
     """Responses API の切れ。戻り値は (grok_truncated, grok_incomplete_reason)。
 
@@ -526,7 +567,7 @@ def grok_truncation_fields(body):
     details = body.get("incomplete_details")
     if isinstance(details, dict):
         raw = details.get("reason")
-        if isinstance(raw, str):
+        if isinstance(raw, str) and raw.strip() in _INCOMPLETE_REASON_ALLOW:
             reason = raw.strip()
     if status == "incomplete":
         return "true", reason
@@ -603,6 +644,8 @@ def month_spent_usd(run_rows, month):
         if not isinstance(r, dict):
             raise CostLedgerError("row")
         ticks = _nonneg_int_token(r.get("cost_in_usd_ticks"))
+        if ticks is not None and not _started_at_readable(r.get("started_at_utc")):
+            raise CostLedgerError("started_at")
         est_flag = (r.get("estimate_counts") or "").strip()
         est_raw = (r.get("estimated_cost_usd") or "").strip()
         if est_flag == "yes" and ticks is None:
@@ -642,6 +685,31 @@ def arm_already_logged(rows, session, strategy_tag):
         r.get("session_date") == session and r.get("strategy_tag") == strategy_tag
         for r in rows
     )
+
+
+def grok_status_allows_rows(body):
+    """行を作ってよいのは status が completed か、status が無い応答だけ。"""
+    if not isinstance(body, dict) or "status" not in body:
+        return True
+    status = body.get("status")
+    return isinstance(status, str) and status.strip() == "completed"
+
+
+def grok_status_reason(body):
+    """拒否した status の固定文言。許可した語だけを使い、生の値は入れない。"""
+    status = body.get("status") if isinstance(body, dict) else None
+    if isinstance(status, str):
+        return _STATUS_REASON_ALLOW.get(status.strip(), "status=unexpected")
+    return "status=unexpected"
+
+
+def _started_at_readable(raw):
+    text = (raw or "").strip()
+    try:
+        parsed = dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return False
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == text
 
 
 def guard_skip_reason(et, weekday, before_open, already):
@@ -1129,6 +1197,26 @@ def _run_grok_arm(*, allowed, et, session, weekday, before_open, already,
 
     usage = _usage_dict(resp)
     ticks = _ticks(usage)
+    truncated, incomplete_reason = grok_truncation_fields(resp)
+    if not grok_status_allows_rows(resp):
+        add(
+            "error", grok_status_reason(resp),
+            cost_in_usd_ticks="" if ticks is None else str(ticks),
+            estimated_cost_usd=estimate_s,
+            estimate_counts="yes" if ticks is None else "no",
+            model_requested=GROK_MODEL, model_returned=(
+                resp.get("model") if isinstance(resp, dict) and isinstance(resp.get("model"), str) else ""
+            ),
+            prompt_sha256=prompt_hash,
+            started_at_utc=started, finished_at_utc=finished,
+            grok_called_at_utc=started,
+            grok_truncated=truncated,
+            grok_incomplete_reason=incomplete_reason,
+            x_search_calls=_detail_count(usage, "x_search_calls"),
+            web_search_calls=_detail_count(usage, "web_search_calls"),
+            citation_count=_citation_count(resp),
+        )
+        return 0
     parse_err = None
     preds = []
     try:
